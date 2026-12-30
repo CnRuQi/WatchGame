@@ -56,11 +56,24 @@ pub fn miuix_card(
     margin: Margin,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    miuix_card_min_height(ui, p, margin, 0.0, add_contents);
+}
+
+/// 等高 MIUIX 卡片：`min_height` 为外框最小总高度，内部内容区自动扣除上下 margin，
+/// 配合 `ui.set_min_height` 确保并排 2/3 列卡片底边严格对齐。
+pub fn miuix_card_min_height(
+    ui: &mut egui::Ui,
+    p: &MiuixPalette,
+    margin: Margin,
+    min_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     let stroke_col = if p.is_dark {
         p.border_hairline
     } else {
         Color32::from_rgba_unmultiplied(210, 215, 224, 165)
     };
+    let inner_min_h = (min_height - f32::from(margin.top) - f32::from(margin.bottom)).max(0.0);
     Frame::new()
         .fill(p.bg_surface)
         .stroke(Stroke::new(1.0_f32, stroke_col))
@@ -69,8 +82,171 @@ pub fn miuix_card(
         .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if inner_min_h > 0.0 {
+                ui.set_min_height(inner_min_h);
+            }
             add_contents(ui);
         });
+}
+
+/// 严格 3 行骨架 + 固定高度的 KPI 砖块：
+/// 顶部 `11px` 标签 + 中间统一 `22px` Bold Mono 数值 + 底部 `10.5px` 副标。
+#[allow(clippy::too_many_arguments)]
+pub fn miuix_kpi_tile(
+    ui: &mut egui::Ui,
+    p: &MiuixPalette,
+    label: &str,
+    value: &str,
+    sub: &str,
+    value_color: Color32,
+    sub_color: Color32,
+    fixed_height: f32,
+) {
+    let w = ui.available_width().max(60.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, fixed_height), Sense::hover());
+    let stroke_col = if p.is_dark {
+        p.border_hairline
+    } else {
+        Color32::from_rgba_unmultiplied(210, 215, 224, 165)
+    };
+    let painter = ui.painter();
+    painter.add(p.card_shadow.as_shape(rect, CornerRadius::same(RADIUS_CARD)));
+    painter.rect_filled(rect, CornerRadius::same(RADIUS_CARD), p.bg_surface);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(RADIUS_CARD),
+        Stroke::new(1.0_f32, stroke_col),
+        StrokeKind::Inside,
+    );
+
+    let pad_y = ((fixed_height - 62.0) * 0.5).clamp(7.0, 12.0);
+    let inner = rect.shrink2(Vec2::new(14.0, pad_y));
+    let label_h = 15.0_f32;
+    let sub_h = 14.0_f32;
+    let value_h = (inner.height() - label_h - sub_h - 4.0).max(24.0);
+
+    let label_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), label_h));
+    let value_rect = Rect::from_min_size(
+        Pos2::new(inner.left(), label_rect.bottom() + 2.0),
+        Vec2::new(inner.width(), value_h),
+    );
+    let sub_rect = Rect::from_min_size(
+        Pos2::new(inner.left(), inner.bottom() - sub_h),
+        Vec2::new(inner.width(), sub_h),
+    );
+
+    let clip = inner.intersect(ui.clip_rect());
+    let mut row_label = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row_label.set_clip_rect(clip);
+    row_label.add(
+        egui::Label::new(
+            RichText::new(label)
+                .font(regular_font(11.0))
+                .color(p.text_tertiary),
+        )
+        .truncate(),
+    );
+
+    let mut row_val = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(value_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row_val.set_clip_rect(clip);
+    row_val.add(
+        egui::Label::new(
+            RichText::new(value)
+                .font(mono_font(22.0))
+                .strong()
+                .color(value_color),
+        )
+        .truncate(),
+    );
+
+    let mut row_sub = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(sub_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row_sub.set_clip_rect(clip);
+    row_sub.add(
+        egui::Label::new(
+            RichText::new(sub)
+                .font(regular_font(10.5))
+                .color(sub_color),
+        )
+        .truncate(),
+    );
+
+    if !sub.is_empty() {
+        resp.on_hover_text(format!("{label}: {value} ({sub})"));
+    }
+}
+
+/// 紧凑等高次级 KPI 小砖块（用于帧率卡片内部 4 项指标统一字号与高度）。
+pub fn miuix_compact_metric(
+    ui: &mut egui::Ui,
+    p: &MiuixPalette,
+    label: &str,
+    value: &str,
+    value_color: Color32,
+    fixed_height: f32,
+) {
+    let w = ui.available_width().max(54.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, fixed_height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), p.bg_inset);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(RADIUS_CONTROL),
+        Stroke::new(1.0_f32, p.border_hairline),
+        StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(Vec2::new(9.0, 5.0));
+    let label_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 13.0));
+    let value_rect = Rect::from_min_size(
+        Pos2::new(inner.left(), inner.bottom() - 20.0),
+        Vec2::new(inner.width(), 20.0),
+    );
+    let clip = inner.intersect(ui.clip_rect());
+
+    let mut row_label = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row_label.set_clip_rect(clip);
+    row_label.add(
+        egui::Label::new(
+            RichText::new(label)
+                .font(regular_font(10.0))
+                .color(p.text_tertiary),
+        )
+        .truncate(),
+    );
+
+    let mut row_val = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(value_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row_val.set_clip_rect(clip);
+    row_val.add(
+        egui::Label::new(
+            RichText::new(value)
+                .font(mono_font(15.5))
+                .strong()
+                .color(value_color),
+        )
+        .truncate(),
+    );
+
+    resp.on_hover_text(format!("{label}: {value}"));
 }
 
 pub fn miuix_inset_box(

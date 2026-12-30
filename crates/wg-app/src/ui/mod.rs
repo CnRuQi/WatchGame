@@ -26,13 +26,23 @@ use self::theme::{
     theme_mode_tooltip, MiuixPalette, RADIUS_CONTROL, RADIUS_INNER,
 };
 use self::widgets::{
-    miuix_anchor_dot, miuix_badge, miuix_brand_logo, miuix_button, miuix_card, miuix_divider,
-    miuix_inset_box, miuix_progress_bar, miuix_section_header, miuix_segmented, miuix_setting_row,
-    miuix_slider, miuix_status_chip, miuix_switch, miuix_theme_icon, miuix_toast,
-    miuix_warning_icon, ButtonShape, ButtonTone,
+    miuix_anchor_dot, miuix_badge, miuix_brand_logo, miuix_button, miuix_card,
+    miuix_card_min_height, miuix_compact_metric, miuix_divider, miuix_inset_box, miuix_kpi_tile,
+    miuix_progress_bar, miuix_section_header, miuix_segmented, miuix_setting_row, miuix_slider,
+    miuix_status_chip, miuix_switch, miuix_theme_icon, miuix_toast, miuix_warning_icon,
+    ButtonShape, ButtonTone,
 };
 
 pub const WINDOW_TITLE: &str = "WatchGame 游戏硬件与帧率监控";
+
+const KPI_TILE_HEIGHT: f32 = 82.0;
+const REALTIME_ROW2_MIN_H: f32 = 286.0;
+const REALTIME_ROW3_MIN_H: f32 = 224.0;
+const STUDIO_CARD_MIN_H: f32 = 540.0;
+const HISTORY_CARD_MIN_H: f32 = 540.0;
+const GAMES_CARD_MIN_H: f32 = 520.0;
+const SETTINGS_CARD_MIN_H: f32 = 340.0;
+const SELF_CHECK_KPI_H: f32 = 80.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -40,17 +50,27 @@ enum Tab {
     HudStudio,
     History,
     GamesAndProcesses,
-    Diagnostics,
+    SettingsAndUpdates,
 }
 
 impl Tab {
     const ALL: [(Tab, &'static str, &'static str); 5] = [
         (Tab::Realtime, "实时监控", "FPS / CPU / GPU / IO"),
         (Tab::HudStudio, "浮窗配置", "HUD 样式与热键"),
-        (Tab::History, "历史报告", "SQLite 曲线与导出"),
-        (Tab::GamesAndProcesses, "游戏名单与进程", "白名单与按需 Top-30"),
-        (Tab::Diagnostics, "系统自检与设置", "句柄监控与软件更新"),
+        (Tab::History, "历史报告", "会话曲线与导出"),
+        (Tab::GamesAndProcesses, "游戏与进程", "名单与 Top-30"),
+        (Tab::SettingsAndUpdates, "设置与更新", "常规、更新与自检"),
     ];
+
+    fn header_copy(self) -> (&'static str, &'static str) {
+        match self {
+            Tab::Realtime => ("实时监控", "首屏总览帧率、处理器、显卡、磁盘与网络状态"),
+            Tab::HudStudio => ("浮窗配置", "定制 Direct2D 无焦点游戏浮窗布局、监控项与热键"),
+            Tab::History => ("历史报告", "回顾 SQLite 游戏会话多指标曲线并支持导出"),
+            Tab::GamesAndProcesses => ("游戏与进程", "维护精确匹配白/黑名单，按需扫描 Top-30 进程"),
+            Tab::SettingsAndUpdates => ("设置与更新", "管理外观与采样周期、软件更新及自身资源自检"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +81,18 @@ enum GameListTab {
     TopProcesses,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSubTab {
+    General,
+    Updates,
+    SelfCheck,
+}
+
 pub struct WatchGameApp {
     client: UiIpcClient,
     active_tab: Tab,
     game_list_subtab: GameListTab,
+    settings_subtab: SettingsSubTab,
     draft_config: AppConfig,
     has_draft_config: bool,
     new_whitelist: String,
@@ -99,6 +127,7 @@ impl WatchGameApp {
             client,
             active_tab: Tab::Realtime,
             game_list_subtab: GameListTab::Whitelist,
+            settings_subtab: SettingsSubTab::General,
             draft_config: AppConfig::default(),
             has_draft_config: false,
             new_whitelist: String::new(),
@@ -141,11 +170,11 @@ impl WatchGameApp {
         if self.active_tab == next {
             return;
         }
-        let was_diag = self.active_tab == Tab::Diagnostics;
-        let is_diag = next == Tab::Diagnostics;
-        if was_diag && !is_diag {
+        let was_settings = self.active_tab == Tab::SettingsAndUpdates;
+        let is_settings = next == Tab::SettingsAndUpdates;
+        if was_settings && !is_settings {
             self.client.send(UiCmd::SetUpdatePolling(false));
-        } else if !was_diag && is_diag {
+        } else if !was_settings && is_settings {
             self.client.send(UiCmd::SetUpdatePolling(true));
             self.client.send(UiCmd::RefreshStorageStats);
             self.client.send(UiCmd::GetUpdateState);
@@ -195,15 +224,15 @@ impl WatchGameApp {
                             ui,
                             if is_portable { "便携版" } else { "安装版" },
                             p.text_secondary,
-                            p.bg_elevated,
+                            p.bg_surface,
                         );
                     });
                 });
             });
 
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             miuix_divider(ui, p, 2.0);
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
             for (tab, title, sub) in Tab::ALL {
                 let selected = self.active_tab == tab;
@@ -212,7 +241,11 @@ impl WatchGameApp {
                 let fill = if selected {
                     p.primary_soft
                 } else if resp.hovered() {
-                    p.bg_elevated
+                    if p.is_dark {
+                        p.bg_elevated
+                    } else {
+                        Color32::from_rgb(0xE6, 0xEA, 0xF0)
+                    }
                 } else {
                     Color32::TRANSPARENT
                 };
@@ -260,7 +293,6 @@ impl WatchGameApp {
 
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.add_space(4.0);
-                // Connection chip
                 let (conn_text, dot_col, text_col, fill_col) = if state.connected {
                     ("守护进程已连接", p.status_ok, p.status_ok_text, p.status_ok_soft)
                 } else {
@@ -269,7 +301,6 @@ impl WatchGameApp {
                 miuix_status_chip(ui, conn_text, dot_col, text_col, fill_col);
                 ui.add_space(6.0);
 
-                // Power mode + handle readout
                 let diag = &state.snapshot.diagnostics;
                 ui.label(
                     RichText::new(format!("句柄 {} (Δ{:+})", diag.handle_count, diag.handle_delta))
@@ -292,14 +323,13 @@ impl WatchGameApp {
                 );
                 ui.add_space(6.0);
 
-                // One-click theme cycle button
                 let mode = self.draft_config.general.theme_mode;
                 let w = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
                 let bg = if resp.hovered() {
                     p.bg_hover
                 } else {
-                    p.bg_elevated
+                    p.bg_surface
                 };
                 let painter = ui.painter();
                 painter.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), bg);
@@ -341,621 +371,948 @@ impl WatchGameApp {
     }
 
     fn render_header(&mut self, ui: &mut Ui, p: &MiuixPalette, state: &UiSharedState) {
-        Frame::new()
-            .fill(p.bg_surface)
-            .stroke(Stroke::new(1.0_f32, p.border_hairline))
-            .inner_margin(Margin::symmetric(14, 9))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        let (title, subtitle) = self.active_tab.header_copy();
+        let full_rect = ui.max_rect();
 
-                    if let Some(ref session) = state.snapshot.active_session {
-                        let tag = if session.is_mock {
-                            format!(
-                                "模拟会话：{} ({})",
-                                session.exe_name,
-                                format_duration(session.elapsed_secs)
-                            )
-                        } else {
-                            format!(
-                                "游戏中：{} · PID {} · {}",
-                                session.exe_name,
-                                session.pid,
-                                format_duration(session.elapsed_secs)
-                            )
-                        };
-                        miuix_status_chip(ui, &tag, p.status_ok, p.status_ok_text, p.status_ok_soft);
-                    } else {
-                        miuix_status_chip(
-                            ui,
-                            "待机 · 未检测到白名单游戏",
-                            p.text_tertiary,
-                            p.text_secondary,
-                            p.bg_elevated,
-                        );
-                    }
-
-                    match &state.snapshot.etw_status {
-                        EtwStatus::Active => miuix_status_chip(
-                            ui,
-                            "ETW 帧率已启用",
-                            p.status_ok,
-                            p.status_ok_text,
-                            p.status_ok_soft,
-                        ),
-                        EtwStatus::AccessDeniedNeedsAdmin => miuix_status_chip(
-                            ui,
-                            "ETW 需管理员提权",
-                            p.status_warn,
-                            p.status_warn_text,
-                            p.status_warn_soft,
-                        ),
-                        EtwStatus::Stopped => miuix_status_chip(
-                            ui,
-                            "ETW 未运行",
-                            p.text_tertiary,
-                            p.text_secondary,
-                            p.bg_elevated,
-                        ),
-                        EtwStatus::Failed(msg) => miuix_status_chip(
-                            ui,
-                            &format!("ETW 异常：{msg}"),
-                            p.status_danger,
-                            p.status_danger_text,
-                            p.status_danger_soft,
-                        ),
-                    };
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let preview_on = self.draft_config.overlay.preview_mode;
-                        if miuix_button(
-                            ui,
-                            p,
-                            if preview_on {
-                                "关闭浮窗预览"
-                            } else {
-                                "桌面预览浮窗"
-                            },
-                            Vec2::new(104.0, 28.0),
-                            if preview_on {
-                                ButtonTone::Tonal
-                            } else {
-                                ButtonTone::Secondary
-                            },
-                            ButtonShape::Pill,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.draft_config.overlay.preview_mode = !preview_on;
-                            self.client.send(UiCmd::SetOverlayPreview(!preview_on));
-                        }
-
-                        let locked = self.draft_config.overlay.locked;
-                        if miuix_button(
-                            ui,
-                            p,
-                            if locked { "解锁拖动" } else { "锁定浮窗" },
-                            Vec2::new(78.0, 28.0),
-                            ButtonTone::Secondary,
-                            ButtonShape::Pill,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.draft_config.overlay.locked = !locked;
-                            self.client.send(UiCmd::SetOverlayLocked(!locked));
-                        }
-
-                        if !state.snapshot.diagnostics.is_elevated {
-                            let resp = ui.add(
-                                egui::Button::new(
-                                    RichText::new("管理员提权启用 ETW")
-                                        .font(bold_font(11.5))
-                                        .color(p.status_warn_text),
-                                )
-                                .fill(p.status_warn_soft)
-                                .stroke(Stroke::new(1.0_f32, p.status_warn))
-                                .corner_radius(CornerRadius::same(14))
-                                .min_size(Vec2::new(136.0, 28.0)),
-                            );
-                            if resp.clicked() {
-                                self.client.send(UiCmd::RequestElevateRestart);
-                            }
-                        }
-                    });
-                });
-            });
-    }
-
-    fn render_realtime(&mut self, ui: &mut Ui, p: &MiuixPalette, state: &UiSharedState) {
-        let snap = &state.snapshot;
-        let colors = &self.draft_config.overlay.colors;
-        let avail = ui.available_width();
-
-        // Hero FPS & FrameTime Card
-        miuix_card(ui, p, Margin::same(16), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                miuix_section_header(
-                    ui,
-                    p,
-                    "帧率与帧生成时间",
-                    Some(&format!("渲染接口：{}", snap.fps.render_api.as_str())),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if miuix_button(
-                        ui,
-                        p,
-                        "重置 Low",
-                        Vec2::new(72.0, 26.0),
-                        ButtonTone::Secondary,
-                        ButtonShape::Pill,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.client.send(UiCmd::ResetFpsLows);
-                    }
-                    if let Some(hz) = snap.fps.mouse_polling_hz {
-                        miuix_status_chip(
-                            ui,
-                            &format!("鼠标 {hz} Hz"),
-                            p.primary_accent,
-                            p.primary_text,
-                            p.primary_soft,
-                        );
-                    }
-                });
-            });
-            ui.add_space(10.0);
-
-            let fcol = fps_color(
-                p,
-                snap.fps.fps,
-                colors.fps_good_threshold,
-                colors.fps_warn_threshold,
-            );
-            let kpis = [
-                (
-                    "实时 FPS",
-                    if snap.fps.fps > 0.0 {
-                        format!("{:.1}", snap.fps.fps)
-                    } else {
-                        "--".to_string()
-                    },
-                    fcol,
-                    30.0,
-                ),
-                (
-                    "1% LOW",
-                    if snap.fps.fps_1_low > 0.0 {
-                        format!("{:.1}", snap.fps.fps_1_low)
-                    } else {
-                        "--".to_string()
-                    },
-                    p.text_primary,
-                    25.0,
-                ),
-                (
-                    "0.1% LOW",
-                    if snap.fps.fps_01_low > 0.0 {
-                        format!("{:.1}", snap.fps.fps_01_low)
-                    } else {
-                        "--".to_string()
-                    },
-                    p.text_secondary,
-                    25.0,
-                ),
-                (
-                    "FRAME TIME",
-                    if snap.fps.frame_time_ms > 0.0 {
-                        format!("{:.2} ms", snap.fps.frame_time_ms)
-                    } else {
-                        "--".to_string()
-                    },
-                    p.primary_text,
-                    22.0,
-                ),
-            ];
-
-            if avail >= 560.0 {
-                ui.columns(4, |cols| {
-                    for (idx, (label, val, col, sz)) in kpis.iter().enumerate() {
-                        miuix_inset_box(&mut cols[idx], p, Margin::symmetric(12, 10), |ui| {
-                            ui.label(
-                                RichText::new(*label)
-                                    .font(regular_font(10.5))
-                                    .color(p.text_tertiary),
-                            );
-                            ui.label(
-                                RichText::new(val)
-                                    .font(mono_font(*sz))
-                                    .strong()
-                                    .color(*col),
-                            );
-                        });
-                    }
-                });
+        ui.horizontal_centered(|ui| {
+            // 右侧最多 3 个不重复紧凑控件：游戏状态单胶囊 + 浮窗预览/锁定复合胶囊 +（仅未提权）管理员提权胶囊
+            let right_width = if !state.snapshot.diagnostics.is_elevated {
+                368.0
             } else {
-                ui.columns(2, |cols| {
-                    for (idx, (label, val, col, sz)) in kpis.iter().enumerate() {
-                        let col_idx = idx % 2;
-                        if idx >= 2 {
-                            cols[col_idx].add_space(6.0);
-                        }
-                        miuix_inset_box(&mut cols[col_idx], p, Margin::symmetric(12, 10), |ui| {
-                            ui.label(
-                                RichText::new(*label)
-                                    .font(regular_font(10.5))
-                                    .color(p.text_tertiary),
-                            );
-                            ui.label(
-                                RichText::new(val)
-                                    .font(mono_font(*sz))
-                                    .strong()
-                                    .color(*col),
-                            );
-                        });
-                    }
-                });
-            }
+                270.0
+            };
+            let left_w = (ui.available_width() - right_width).max(160.0);
 
-            ui.add_space(10.0);
-            draw_frametime_chart(ui, p, &snap.fps.frame_time_history_ms, 118.0);
-        });
-
-        ui.add_space(10.0);
-
-        // CPU + GPU row
-        let render_cpu_card = |ui: &mut Ui| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
-                miuix_section_header(ui, p, "处理器 (CPU)", None);
-                ui.label(
-                    RichText::new(&snap.cpu.model_name)
-                        .font(regular_font(12.0))
-                        .color(p.text_secondary),
-                );
-                ui.add_space(6.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("{:.1}%", snap.cpu.total_usage_pct))
-                            .font(mono_font(26.0))
-                            .strong()
-                            .color(p.primary_text),
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 42.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .font(bold_font(16.5))
+                                .color(p.text_primary),
+                        )
+                        .truncate(),
                     );
-                    let (dot, tc, bg) =
-                        temp_colors(p, snap.cpu.temp_c, colors.temp_warn_c, colors.temp_crit_c);
-                    let t_str = snap
-                        .cpu
-                        .temp_c
-                        .map(|t| format!("温度 {t:.0}°C"))
-                        .unwrap_or_else(|| "温度 无驱动".to_string());
-                    miuix_status_chip(ui, &t_str, dot, tc, bg);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .font(regular_font(11.5))
+                                .color(p.text_tertiary),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                // 控件 3（仅未提权时出现）：1 个紧凑管理员提权胶囊
+                if !state.snapshot.diagnostics.is_elevated {
+                    let resp = ui.add(
+                        egui::Button::new(
+                            RichText::new("管理员提权")
+                                .font(bold_font(11.5))
+                                .color(p.status_warn_text),
+                        )
+                        .fill(p.status_warn_soft)
+                        .stroke(Stroke::new(1.0_f32, p.status_warn))
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::new(86.0, 28.0)),
+                    );
+                    if resp
+                        .on_hover_text("以管理员身份重启并启用 ETW 帧率采集")
+                        .clicked()
+                    {
+                        self.client.send(UiCmd::RequestElevateRestart);
+                    }
+                }
+
+                // 控件 2：浮窗预览 / 锁定一体式快捷胶囊
+                let preview_on = self.draft_config.overlay.preview_mode;
+                let locked = self.draft_config.overlay.locked;
+                Frame::new()
+                    .fill(p.bg_surface)
+                    .stroke(Stroke::new(1.0_f32, p.border_hairline))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let lock_btn = egui::Button::new(
+                                RichText::new(if locked { "已锁定" } else { "锁定" })
+                                    .font(regular_font(11.0))
+                                    .color(if locked {
+                                        p.primary_text
+                                    } else {
+                                        p.text_secondary
+                                    }),
+                            )
+                            .fill(if locked {
+                                p.primary_soft
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(12))
+                            .min_size(Vec2::new(50.0, 24.0));
+                            if ui
+                                .add(lock_btn)
+                                .on_hover_text("切换浮窗锁定/鼠标穿透状态")
+                                .clicked()
+                            {
+                                self.draft_config.overlay.locked = !locked;
+                                self.client.send(UiCmd::SetOverlayLocked(!locked));
+                            }
+
+                            let prev_btn = egui::Button::new(
+                                RichText::new(if preview_on { "预览中" } else { "预览" })
+                                    .font(if preview_on {
+                                        bold_font(11.0)
+                                    } else {
+                                        regular_font(11.0)
+                                    })
+                                    .color(if preview_on {
+                                        p.primary_text
+                                    } else {
+                                        p.text_secondary
+                                    }),
+                            )
+                            .fill(if preview_on {
+                                p.primary_soft
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(12))
+                            .min_size(Vec2::new(52.0, 24.0));
+                            if ui
+                                .add(prev_btn)
+                                .on_hover_text("在桌面开启或关闭游戏浮窗实时预览")
+                                .clicked()
+                            {
+                                self.draft_config.overlay.preview_mode = !preview_on;
+                                self.client.send(UiCmd::SetOverlayPreview(!preview_on));
+                            }
+                        });
+                    });
+
+                // 控件 1：游戏状态单胶囊
+                if let Some(ref session) = state.snapshot.active_session {
+                    let short_exe = if session.exe_name.chars().count() > 14 {
+                        let s: String = session.exe_name.chars().take(12).collect();
+                        format!("{s}…")
+                    } else {
+                        session.exe_name.clone()
+                    };
+                    let tag = if session.is_mock {
+                        format!("模拟 {short_exe} · {}", format_duration(session.elapsed_secs))
+                    } else {
+                        format!("{short_exe} · {}", format_duration(session.elapsed_secs))
+                    };
+                    miuix_status_chip(ui, &tag, p.status_ok, p.status_ok_text, p.status_ok_soft);
+                } else {
                     miuix_status_chip(
                         ui,
-                        &format!("{:.0} MHz", snap.cpu.avg_clock_mhz),
+                        "游戏待机",
                         p.text_tertiary,
                         p.text_secondary,
                         p.bg_elevated,
                     );
-                    if let Some(w) = snap.cpu.power_w {
-                        miuix_status_chip(
-                            ui,
-                            &format!("{w:.1} W"),
-                            p.status_warn,
-                            p.status_warn_text,
-                            p.status_warn_soft,
-                        );
-                    }
-                });
+                }
+            });
+        });
 
+        // 柔和底部分隔线，左右微缩避免与侧边栏十字硬相交
+        let y = full_rect.bottom() - 0.5;
+        ui.painter().line_segment(
+            [
+                Pos2::new(full_rect.left() + 14.0, y),
+                Pos2::new(full_rect.right() - 14.0, y),
+            ],
+            Stroke::new(1.0_f32, p.border_hairline),
+        );
+    }
+
+    fn render_realtime(&mut self, ui: &mut Ui, p: &MiuixPalette, state: &UiSharedState) {
+        let snap = &state.snapshot;
+        let diag = &snap.diagnostics;
+        let colors = &self.draft_config.overlay.colors;
+        let avail = ui.available_width();
+        let primary_gpu = snap.gpus.first();
+
+        // === 第 1 行：4 等高核心 KPI 砖块（固定 82.0） ===
+        let needs_admin_etw =
+            !diag.is_elevated || matches!(snap.etw_status, EtwStatus::AccessDeniedNeedsAdmin);
+        let (fps_val, fps_sub, fps_sub_col) = if snap.fps.fps > 0.0 {
+            (
+                format!("{:.1}", snap.fps.fps),
+                format!(
+                    "1%L {:.1} · FT {:.1}ms",
+                    snap.fps.fps_1_low, snap.fps.frame_time_ms
+                ),
+                p.text_secondary,
+            )
+        } else if needs_admin_etw {
+            ("--".to_string(), "需管理员启用 ETW".to_string(), p.status_warn_text)
+        } else if matches!(snap.etw_status, EtwStatus::Active) {
+            ("--".to_string(), "等待游戏画面".to_string(), p.text_secondary)
+        } else if matches!(snap.etw_status, EtwStatus::Failed(_)) {
+            ("--".to_string(), "ETW 采集异常".to_string(), p.status_danger_text)
+        } else {
+            ("--".to_string(), "ETW 未运行".to_string(), p.text_tertiary)
+        };
+        let fps_col = fps_color(
+            p,
+            snap.fps.fps,
+            colors.fps_good_threshold,
+            colors.fps_warn_threshold,
+        );
+
+        let mut cpu_parts: Vec<String> = Vec::with_capacity(3);
+        if let Some(t) = snap.cpu.temp_c {
+            cpu_parts.push(format!("{t:.0}°C"));
+        }
+        if let Some(w) = snap.cpu.power_w {
+            cpu_parts.push(format!("{w:.0}W"));
+        }
+        if snap.cpu.avg_clock_mhz > 0.0 {
+            cpu_parts.push(format!("{:.1}G", snap.cpu.avg_clock_mhz / 1000.0));
+        }
+        let cpu_sub = if cpu_parts.is_empty() {
+            format!("{}P + {}E 核", snap.cpu.p_core_count, snap.cpu.e_core_count)
+        } else {
+            cpu_parts.join(" · ")
+        };
+        let (_, cpu_temp_tc, _) =
+            temp_colors(p, snap.cpu.temp_c, colors.temp_warn_c, colors.temp_crit_c);
+
+        let (gpu_val, gpu_sub, gpu_val_col, gpu_sub_col) = if let Some(g) = primary_gpu {
+            let mut parts: Vec<String> = Vec::with_capacity(3);
+            if let Some(t) = g.temp_c {
+                parts.push(format!("{t:.0}°C"));
+            }
+            if let Some(clk) = g.clock_mhz {
+                parts.push(format!("{clk}MHz"));
+            }
+            if let Some(w) = g.power_w {
+                parts.push(format!("{w:.0}W"));
+            }
+            let sub = if parts.is_empty() {
+                g.backend.clone()
+            } else {
+                parts.join(" · ")
+            };
+            let (_, gtc, _) = temp_colors(p, g.temp_c, colors.temp_warn_c, colors.temp_crit_c);
+            (format!("{:.0}%", g.usage_pct), sub, p.status_ok_text, gtc)
+        } else {
+            (
+                "--".to_string(),
+                "未检测到物理 GPU".to_string(),
+                p.text_tertiary,
+                p.text_tertiary,
+            )
+        };
+
+        let ram_val = format!("{:.1} GB", snap.memory.used_mb / 1024.0);
+        let ram_sub = if let Some(g) = primary_gpu.filter(|g| g.vram_total_mb > 0.0) {
+            format!(
+                "VRAM {:.1} / {:.1} GB",
+                g.vram_used_mb / 1024.0,
+                g.vram_total_mb / 1024.0
+            )
+        } else {
+            format!(
+                "RAM {:.0}% · 共 {:.0} GB",
+                snap.memory.usage_pct,
+                snap.memory.total_mb / 1024.0
+            )
+        };
+
+        let kpis = [
+            ("实时 FPS", fps_val, fps_sub, fps_col, fps_sub_col),
+            ("处理器 CPU", format!("{:.1}%", snap.cpu.total_usage_pct), cpu_sub, p.primary_text, cpu_temp_tc),
+            ("显卡 GPU", gpu_val, gpu_sub, gpu_val_col, gpu_sub_col),
+            ("内存 & 显存", ram_val, ram_sub, p.primary_text, p.text_secondary),
+        ];
+
+        if avail >= 560.0 {
+            ui.columns(4, |cols| {
+                for (i, (label, val, sub, vc, sc)) in kpis.iter().enumerate() {
+                    miuix_kpi_tile(&mut cols[i], p, label, val, sub, *vc, *sc, KPI_TILE_HEIGHT);
+                }
+            });
+        } else {
+            ui.columns(2, |cols| {
+                for (i, (label, val, sub, vc, sc)) in kpis.iter().enumerate() {
+                    let c = i % 2;
+                    if i >= 2 {
+                        cols[c].add_space(8.0);
+                    }
+                    miuix_kpi_tile(&mut cols[c], p, label, val, sub, *vc, *sc, KPI_TILE_HEIGHT);
+                }
+            });
+        }
+
+        ui.add_space(10.0);
+
+        // === 第 2 行：等高 2 列（min_h = 286.0） ===
+        let render_cpu_card = |ui: &mut Ui| {
+            miuix_card_min_height(ui, p, Margin::same(14), REALTIME_ROW2_MIN_H, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // 标题行固定 26px，与右卡基准线严格对齐
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        miuix_section_header(ui, p, "处理器核心与 P/E 调度", None);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            miuix_badge(
+                                ui,
+                                &format!("{}P + {}E", snap.cpu.p_core_count, snap.cpu.e_core_count),
+                                p.text_secondary,
+                                p.bg_elevated,
+                            );
+                        });
+                    },
+                );
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
+
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if snap.cpu.model_name.is_empty() {
+                            "未获取到处理器型号"
+                        } else {
+                            &snap.cpu.model_name
+                        })
+                        .font(regular_font(11.5))
+                        .color(p.text_secondary),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let p_txt = format!(
-                        "P核 ({})  {}  {}",
-                        snap.cpu.p_core_count,
+                        "P核 {} · {}",
                         snap.cpu
                             .p_core_usage_pct
                             .map(|v| format!("{v:.1}%"))
                             .unwrap_or_else(|| "--".into()),
                         snap.cpu
                             .p_core_clock_mhz
-                            .map(|v| format!("{v:.0}MHz"))
-                            .unwrap_or_default()
+                            .map(|v| format!("{:.1}G", v / 1000.0))
+                            .unwrap_or_else(|| "--".into()),
                     );
                     let e_txt = format!(
-                        "E核 ({})  {}  {}",
-                        snap.cpu.e_core_count,
+                        "E核 {} · {}",
                         snap.cpu
                             .e_core_usage_pct
                             .map(|v| format!("{v:.1}%"))
                             .unwrap_or_else(|| "--".into()),
                         snap.cpu
                             .e_core_clock_mhz
-                            .map(|v| format!("{v:.0}MHz"))
-                            .unwrap_or_default()
+                            .map(|v| format!("{:.1}G", v / 1000.0))
+                            .unwrap_or_else(|| "--".into()),
                     );
                     miuix_status_chip(ui, &p_txt, p.p_core_accent, p.p_core_text, p.p_core_soft);
                     miuix_status_chip(ui, &e_txt, p.e_core_accent, p.e_core_text, p.e_core_soft);
+                    if let Some(w) = snap.cpu.power_w {
+                        miuix_badge(ui, &format!("{w:.1}W"), p.status_warn_text, p.status_warn_soft);
+                    }
                 });
+                ui.add_space(10.0);
 
-                ui.add_space(8.0);
                 draw_core_bars(
                     ui,
                     p,
                     &snap.cpu.per_core_usage_pct,
                     &snap.cpu.per_core_is_p_core,
                     &snap.cpu.per_core_clock_mhz,
-                    118.0,
+                    124.0,
                 );
-                if !snap.cpu.temp_source.is_empty() {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!("温度来源：{}", snap.cpu.temp_source))
-                            .font(regular_font(10.5))
-                            .color(p.text_tertiary),
-                    );
-                }
+                ui.add_space(8.0);
+
+                // 底部行与右卡提示行齐平（先分配右侧均频，剩余宽度给左侧截断文案）
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new(format!("均频 {:.0} MHz", snap.cpu.avg_clock_mhz))
+                                .font(mono_font(10.5))
+                                .color(p.text_secondary),
+                        );
+                        ui.with_layout(
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let src_text = if snap.cpu.temp_source.is_empty() {
+                                    "温度来源：暂未检测".to_string()
+                                } else {
+                                    format!("温度来源：{}", snap.cpu.temp_source)
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(src_text)
+                                            .font(regular_font(10.5))
+                                            .color(p.text_tertiary),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    },
+                );
             });
         };
 
-        let render_gpu_card = |ui: &mut Ui| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
-                miuix_section_header(ui, p, "显卡 (GPU)", Some("已过滤虚拟显示适配器"));
-                ui.add_space(6.0);
-                if snap.gpus.is_empty() {
-                    ui.label(
-                        RichText::new("未检测到物理 GPU")
-                            .font(regular_font(12.0))
-                            .color(p.text_tertiary),
-                    );
-                } else {
-                    for (idx, g) in snap.gpus.iter().enumerate() {
-                        if idx > 0 {
-                            ui.add_space(6.0);
-                        }
-                        miuix_inset_box(ui, p, Margin::same(12), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&g.name)
-                                        .font(bold_font(12.5))
-                                        .color(p.text_primary),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        miuix_badge(ui, &g.backend, p.text_secondary, p.bg_elevated);
-                                    },
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{:.0}%", g.usage_pct))
-                                        .font(mono_font(22.0))
-                                        .strong()
-                                        .color(p.status_ok_text),
-                                );
-                                let (dot, tc, bg) =
-                                    temp_colors(p, g.temp_c, colors.temp_warn_c, colors.temp_crit_c);
-                                miuix_status_chip(
-                                    ui,
-                                    &g.temp_c
-                                        .map(|t| format!("{t:.0}°C"))
-                                        .unwrap_or_else(|| "--".into()),
-                                    dot,
-                                    tc,
-                                    bg,
-                                );
-                                if let Some(clk) = g.clock_mhz {
-                                    miuix_status_chip(
-                                        ui,
-                                        &format!("{clk} MHz"),
-                                        p.primary_accent,
-                                        p.primary_text,
-                                        p.primary_soft,
-                                    );
-                                }
-                                if let Some(pwr) = g.power_w {
-                                    miuix_status_chip(
-                                        ui,
-                                        &format!("{pwr:.1} W"),
-                                        p.status_warn,
-                                        p.status_warn_text,
-                                        p.status_warn_soft,
-                                    );
-                                }
-                                if let Some(fan) = g.fan_pct {
-                                    miuix_status_chip(
-                                        ui,
-                                        &format!("风扇 {fan:.0}%"),
-                                        p.text_tertiary,
-                                        p.text_secondary,
-                                        p.bg_elevated,
-                                    );
-                                } else if let Some(rpm) = g.fan_rpm {
-                                    miuix_status_chip(
-                                        ui,
-                                        &format!("{rpm} RPM"),
-                                        p.text_tertiary,
-                                        p.text_secondary,
-                                        p.bg_elevated,
-                                    );
-                                }
-                            });
-                            ui.add_space(4.0);
-                            let vram_ratio = if g.vram_total_mb > 0.0 {
-                                g.vram_used_mb / g.vram_total_mb
-                            } else {
-                                0.0
-                            };
-                            miuix_progress_bar(
+        let render_fps_card = |ui: &mut Ui| {
+            miuix_card_min_height(ui, p, Margin::same(14), REALTIME_ROW2_MIN_H, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // 标题行固定 26px
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        miuix_section_header(ui, p, "帧率与帧生成时间", None);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if miuix_button(
                                 ui,
                                 p,
-                                vram_ratio,
-                                p.primary_accent,
-                                9.0,
-                                Some("显存 (VRAM)"),
-                                Some(&format!(
-                                    "{:.0} / {:.0} MB ({:.0}%)",
-                                    g.vram_used_mb,
-                                    g.vram_total_mb,
-                                    vram_ratio * 100.0
-                                )),
-                            );
+                                "重置 Low",
+                                Vec2::new(66.0, 24.0),
+                                ButtonTone::Secondary,
+                                ButtonShape::Pill,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.client.send(UiCmd::ResetFpsLows);
+                            }
+                            if let Some(hz) = snap.fps.mouse_polling_hz {
+                                miuix_badge(
+                                    ui,
+                                    &format!("鼠标 {hz} Hz"),
+                                    p.primary_text,
+                                    p.primary_soft,
+                                );
+                            }
                         });
+                    },
+                );
+                ui.add_space(8.0);
+
+                // 4 项紧凑等高小指标（统一字号 15.5px Bold Mono + 统一高度 44.0）
+                let mini_kpis = [
+                    (
+                        "实时 FPS",
+                        if snap.fps.fps > 0.0 {
+                            format!("{:.1}", snap.fps.fps)
+                        } else {
+                            "--".to_string()
+                        },
+                        fps_col,
+                    ),
+                    (
+                        "1% Low",
+                        if snap.fps.fps_1_low > 0.0 {
+                            format!("{:.1}", snap.fps.fps_1_low)
+                        } else {
+                            "--".to_string()
+                        },
+                        p.text_primary,
+                    ),
+                    (
+                        "0.1% Low",
+                        if snap.fps.fps_01_low > 0.0 {
+                            format!("{:.1}", snap.fps.fps_01_low)
+                        } else {
+                            "--".to_string()
+                        },
+                        p.text_secondary,
+                    ),
+                    (
+                        "FrameTime",
+                        if snap.fps.frame_time_ms > 0.0 {
+                            format!("{:.2} ms", snap.fps.frame_time_ms)
+                        } else {
+                            "--".to_string()
+                        },
+                        p.primary_text,
+                    ),
+                ];
+                ui.columns(4, |cols| {
+                    for (idx, (lbl, val, col)) in mini_kpis.iter().enumerate() {
+                        miuix_compact_metric(&mut cols[idx], p, lbl, val, *col, 44.0);
                     }
-                }
+                });
+                ui.add_space(10.0);
+
+                draw_frametime_chart(ui, p, &snap.fps.frame_time_history_ms, 124.0);
+                ui.add_space(8.0);
+
+                // 底部提示与操作行固定 26px（先分配右侧按钮，防止左侧提示文本挤出按钮）
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if needs_admin_etw {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let btn = egui::Button::new(
+                                RichText::new("以管理员重启启用 ETW")
+                                    .font(bold_font(11.0))
+                                    .color(p.status_warn_text),
+                            )
+                            .fill(p.status_warn_soft)
+                            .stroke(Stroke::new(1.0_f32, p.status_warn))
+                            .corner_radius(CornerRadius::same(12))
+                            .min_size(Vec2::new(138.0, 24.0));
+                            if ui.add(btn).clicked() {
+                                self.client.send(UiCmd::RequestElevateRestart);
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("未提权，ETW 帧率采集暂不可用")
+                                                .font(regular_font(11.0))
+                                                .color(p.status_warn_text),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        } else {
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let status_txt = match &snap.etw_status {
+                                        EtwStatus::Active => {
+                                            format!(
+                                                "接口 {} · ETW 采集中",
+                                                snap.fps.render_api.as_str()
+                                            )
+                                        }
+                                        EtwStatus::Failed(msg) => format!("ETW 异常：{msg}"),
+                                        EtwStatus::Stopped => "ETW 未启动".to_string(),
+                                        EtwStatus::AccessDeniedNeedsAdmin => {
+                                            "需管理员启用 ETW".to_string()
+                                        }
+                                    };
+                                    let status_col = match &snap.etw_status {
+                                        EtwStatus::Active => p.status_ok_text,
+                                        EtwStatus::Failed(_) => p.status_danger_text,
+                                        _ => p.text_tertiary,
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(status_txt)
+                                                .font(regular_font(11.0))
+                                                .color(status_col),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        }
+                    },
+                );
             });
         };
 
-        if avail >= 760.0 {
+        if avail >= 720.0 {
             ui.columns(2, |cols| {
                 render_cpu_card(&mut cols[0]);
-                render_gpu_card(&mut cols[1]);
+                render_fps_card(&mut cols[1]);
             });
         } else {
             render_cpu_card(ui);
             ui.add_space(10.0);
-            render_gpu_card(ui);
+            render_fps_card(ui);
         }
 
         ui.add_space(10.0);
 
-        // Memory / Disk / Network row
-        let render_ram_card = |ui: &mut Ui| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
-                miuix_section_header(ui, p, "内存 (RAM)", None);
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("{:.1}%", snap.memory.usage_pct))
-                        .font(mono_font(22.0))
-                        .strong()
-                        .color(p.primary_text),
+        // === 第 3 行：等高 3 列（min_h = 224.0） ===
+        let render_gpu_card = |ui: &mut Ui| {
+            miuix_card_min_height(ui, p, Margin::same(14), REALTIME_ROW3_MIN_H, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        miuix_section_header(ui, p, "显卡详情 (GPU & VRAM)", None);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            miuix_badge(
+                                ui,
+                                &format!("{} 张", snap.gpus.len()),
+                                p.text_secondary,
+                                p.bg_elevated,
+                            );
+                        });
+                    },
                 );
+                ui.add_space(8.0);
+
+                ScrollArea::vertical()
+                    .id_salt("gpu_detail_scroll")
+                    .max_height(162.0)
+                    .show(ui, |ui| {
+                        if snap.gpus.is_empty() {
+                            miuix_inset_box(ui, p, Margin::same(12), |ui| {
+                                ui.label(
+                                    RichText::new("未检测到物理 GPU（已过滤虚拟适配器）")
+                                        .font(regular_font(11.5))
+                                        .color(p.text_tertiary),
+                                );
+                            });
+                        } else {
+                            for (idx, g) in snap.gpus.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.add_space(6.0);
+                                }
+                                miuix_inset_box(ui, p, Margin::same(10), |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                miuix_badge(
+                                                    ui,
+                                                    &g.backend,
+                                                    p.text_secondary,
+                                                    p.bg_elevated,
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&g.name)
+                                                                    .font(bold_font(11.5))
+                                                                    .color(p.text_primary),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                                        ui.label(
+                                            RichText::new(format!("{:.0}%", g.usage_pct))
+                                                .font(mono_font(18.0))
+                                                .strong()
+                                                .color(p.status_ok_text),
+                                        );
+                                        let (dot, tc, bg) = temp_colors(
+                                            p,
+                                            g.temp_c,
+                                            colors.temp_warn_c,
+                                            colors.temp_crit_c,
+                                        );
+                                        miuix_status_chip(
+                                            ui,
+                                            &g.temp_c
+                                                .map(|t| format!("{t:.0}°C"))
+                                                .unwrap_or_else(|| "--".into()),
+                                            dot,
+                                            tc,
+                                            bg,
+                                        );
+                                        if let Some(clk) = g.clock_mhz {
+                                            miuix_badge(
+                                                ui,
+                                                &format!("{clk}MHz"),
+                                                p.primary_text,
+                                                p.primary_soft,
+                                            );
+                                        }
+                                        if let Some(pwr) = g.power_w {
+                                            miuix_badge(
+                                                ui,
+                                                &format!("{pwr:.0}W"),
+                                                p.status_warn_text,
+                                                p.status_warn_soft,
+                                            );
+                                        }
+                                        if let Some(fan) = g.fan_pct {
+                                            miuix_badge(
+                                                ui,
+                                                &format!("风扇 {fan:.0}%"),
+                                                p.text_secondary,
+                                                p.bg_elevated,
+                                            );
+                                        } else if let Some(rpm) = g.fan_rpm {
+                                            miuix_badge(
+                                                ui,
+                                                &format!("{rpm}RPM"),
+                                                p.text_secondary,
+                                                p.bg_elevated,
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    let vram_ratio = if g.vram_total_mb > 0.0 {
+                                        g.vram_used_mb / g.vram_total_mb
+                                    } else {
+                                        0.0
+                                    };
+                                    miuix_progress_bar(
+                                        ui,
+                                        p,
+                                        vram_ratio,
+                                        p.primary_accent,
+                                        8.0,
+                                        Some("显存 (VRAM)"),
+                                        Some(&format!(
+                                            "{:.1} / {:.1} GB ({:.0}%)",
+                                            g.vram_used_mb / 1024.0,
+                                            g.vram_total_mb / 1024.0,
+                                            vram_ratio * 100.0
+                                        )),
+                                    );
+                                });
+                            }
+                        }
+                    });
+            });
+        };
+
+        let render_disk_card = |ui: &mut Ui| {
+            miuix_card_min_height(ui, p, Margin::same(14), REALTIME_ROW3_MIN_H, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        miuix_section_header(ui, p, "磁盘健康与容量", None);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            miuix_badge(
+                                ui,
+                                &format!("{} 项", snap.disks.len()),
+                                p.text_secondary,
+                                p.bg_elevated,
+                            );
+                        });
+                    },
+                );
+                ui.add_space(8.0);
+
+                ScrollArea::vertical()
+                    .id_salt("disk_detail_scroll")
+                    .max_height(156.0)
+                    .show(ui, |ui| {
+                        if snap.disks.is_empty() {
+                            ui.label(
+                                RichText::new("暂未获取到磁盘信息")
+                                    .font(regular_font(11.5))
+                                    .color(p.text_tertiary),
+                            );
+                        } else {
+                            for (idx, d) in snap.disks.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.add_space(6.0);
+                                }
+                                let ratio = if d.total_gb > 0.0 {
+                                    d.used_gb / d.total_gb
+                                } else {
+                                    0.0
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.0}/{:.0} GB",
+                                                    d.used_gb, d.total_gb
+                                                ))
+                                                .font(mono_font(10.5))
+                                                .color(p.text_secondary),
+                                            );
+                                            if let Some(temp) = d.temp_c {
+                                                let (_, tc, bg) =
+                                                    temp_colors(p, Some(temp), 55.0, 68.0);
+                                                miuix_badge(ui, &format!("{temp:.0}°C"), tc, bg);
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    let label =
+                                                        d.mount_point.as_deref().unwrap_or(&d.name);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(label)
+                                                                .font(mono_font(11.5))
+                                                                .strong()
+                                                                .color(p.text_primary),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                let bar_col = if ratio >= 0.9 {
+                                    p.status_danger
+                                } else if ratio >= 0.78 {
+                                    p.status_warn
+                                } else {
+                                    p.status_ok
+                                };
+                                miuix_progress_bar(ui, p, ratio, bar_col, 6.0, None, None);
+                                if d.read_mb_s > 0.01 || d.write_mb_s > 0.01 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "读 {:.1} MB/s · 写 {:.1} MB/s",
+                                            d.read_mb_s, d.write_mb_s
+                                        ))
+                                        .font(mono_font(9.5))
+                                        .color(p.text_tertiary),
+                                    );
+                                }
+                            }
+                        }
+                    });
+            });
+        };
+
+        let render_ram_net_card = |ui: &mut Ui| {
+            miuix_card_min_height(ui, p, Margin::same(14), REALTIME_ROW3_MIN_H, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        miuix_section_header(ui, p, "内存与网络吞吐", None);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            miuix_badge(
+                                ui,
+                                &format!("{:.0} GB", snap.memory.total_mb / 1024.0),
+                                p.text_secondary,
+                                p.bg_elevated,
+                            );
+                        });
+                    },
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{:.1}%", snap.memory.usage_pct))
+                            .font(mono_font(20.0))
+                            .strong()
+                            .color(p.primary_text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.1} / {:.1} GB",
+                                snap.memory.used_mb / 1024.0,
+                                snap.memory.total_mb / 1024.0
+                            ))
+                            .font(mono_font(11.0))
+                            .color(p.text_secondary),
+                        );
+                    });
+                });
                 ui.add_space(4.0);
                 miuix_progress_bar(
                     ui,
                     p,
                     snap.memory.usage_pct / 100.0,
                     p.primary_accent,
-                    9.0,
-                    Some("已用 / 总量"),
-                    Some(&format!(
-                        "{:.1} / {:.1} GB",
-                        snap.memory.used_mb / 1024.0,
-                        snap.memory.total_mb / 1024.0
-                    )),
+                    8.0,
+                    None,
+                    None,
                 );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "可用 {:.1} GB · 提交 {:.1}/{:.1} GB",
-                        snap.memory.available_mb / 1024.0,
-                        snap.memory.commit_used_mb / 1024.0,
-                        snap.memory.commit_total_mb / 1024.0
-                    ))
-                    .font(regular_font(11.0))
-                    .color(p.text_tertiary),
+                ui.add_space(5.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "可用 {:.1} GB · 提交 {:.1}/{:.1} GB",
+                            snap.memory.available_mb / 1024.0,
+                            snap.memory.commit_used_mb / 1024.0,
+                            snap.memory.commit_total_mb / 1024.0
+                        ))
+                        .font(regular_font(10.5))
+                        .color(p.text_tertiary),
+                    )
+                    .truncate(),
                 );
-            });
-        };
 
-        let render_disk_card = |ui: &mut Ui| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
-                miuix_section_header(ui, p, "磁盘 (Disk)", None);
-                ui.add_space(6.0);
-                for d in snap.disks.iter().take(4) {
-                    let ratio = if d.total_gb > 0.0 {
-                        d.used_gb / d.total_gb
-                    } else {
-                        0.0
-                    };
-                    ui.horizontal(|ui| {
-                        let label = d.mount_point.as_deref().unwrap_or(&d.name);
-                        ui.label(
-                            RichText::new(label)
-                                .font(mono_font(12.0))
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        if let Some(temp) = d.temp_c {
-                            let (dot, tc, bg) = temp_colors(p, Some(temp), 55.0, 68.0);
-                            miuix_status_chip(ui, &format!("{temp:.0}°C"), dot, tc, bg);
+                ui.add_space(8.0);
+                miuix_divider(ui, p, 0.0);
+                ui.add_space(8.0);
+
+                ScrollArea::vertical()
+                    .id_salt("net_detail_scroll")
+                    .max_height(68.0)
+                    .show(ui, |ui| {
+                        if snap.network.is_empty() {
+                            ui.label(
+                                RichText::new("暂无活跃物理网卡")
+                                    .font(regular_font(11.0))
+                                    .color(p.text_tertiary),
+                            );
+                        } else {
+                            for (idx, n) in snap.network.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.add_space(5.0);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&n.adapter_name)
+                                            .font(bold_font(11.0))
+                                            .color(p.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    ui.label(
+                                        RichText::new(format!("下行 {}", format_speed_kb(n.download_kb_s)))
+                                            .font(mono_font(10.5))
+                                            .color(p.status_ok_text),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("上行 {}", format_speed_kb(n.upload_kb_s)))
+                                            .font(mono_font(10.5))
+                                            .color(p.primary_text),
+                                    );
+                                });
+                            }
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{:.0}/{:.0} GB", d.used_gb, d.total_gb))
-                                    .font(mono_font(10.5))
-                                    .color(p.text_secondary),
-                            );
-                        });
                     });
-                    miuix_progress_bar(ui, p, ratio, p.status_ok, 7.0, None, None);
-                    if d.read_mb_s > 0.01 || d.write_mb_s > 0.01 {
-                        ui.label(
-                            RichText::new(format!(
-                                "读 {:.1} MB/s · 写 {:.1} MB/s",
-                                d.read_mb_s, d.write_mb_s
-                            ))
-                            .font(mono_font(10.0))
-                            .color(p.text_tertiary),
-                        );
-                    }
-                    ui.add_space(3.0);
-                }
             });
         };
 
-        let render_net_card = |ui: &mut Ui| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
-                miuix_section_header(ui, p, "网络 (Network)", Some("物理网卡"));
-                ui.add_space(6.0);
-                if snap.network.is_empty() {
-                    ui.label(
-                        RichText::new("暂无活跃物理网卡")
-                            .font(regular_font(12.0))
-                            .color(p.text_tertiary),
-                    );
-                } else {
-                    for n in snap.network.iter().take(4) {
-                        ui.label(
-                            RichText::new(&n.adapter_name)
-                                .font(bold_font(11.5))
-                                .color(p.text_primary),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("下行 {:.1} KB/s", n.download_kb_s))
-                                    .font(mono_font(11.0))
-                                    .color(p.status_ok_text),
-                            );
-                            ui.label(
-                                RichText::new(format!("上行 {:.1} KB/s", n.upload_kb_s))
-                                    .font(mono_font(11.0))
-                                    .color(p.primary_text),
-                            );
-                        });
-                        ui.add_space(4.0);
-                    }
-                }
-            });
-        };
-
-        if avail >= 840.0 {
+        if avail >= 800.0 {
             ui.columns(3, |cols| {
-                render_ram_card(&mut cols[0]);
+                render_gpu_card(&mut cols[0]);
                 render_disk_card(&mut cols[1]);
-                render_net_card(&mut cols[2]);
+                render_ram_net_card(&mut cols[2]);
             });
         } else {
-            render_ram_card(ui);
+            render_gpu_card(ui);
             ui.add_space(10.0);
             render_disk_card(ui);
             ui.add_space(10.0);
-            render_net_card(ui);
+            render_ram_net_card(ui);
         }
     }
 
@@ -967,21 +1324,23 @@ impl WatchGameApp {
 
         {
             let ov = &mut self.draft_config.overlay;
-            miuix_card(ui, p, Margin::same(16), |ui| {
+            // 单行紧凑开关 + 操作条（无重复大标题）
+            miuix_card(ui, p, Margin::symmetric(14, 10), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    miuix_section_header(
-                        ui,
-                        p,
-                        "浮窗配置 (HUD Studio)",
-                        Some("Direct2D 分层无焦点窗口"),
-                    );
+                    ui.spacing_mut().item_spacing = Vec2::new(16.0, 6.0);
+                    if miuix_switch(ui, p, "ov_enabled", &mut ov.enabled, "启用浮窗").changed() {
+                        visible_toggle = Some(ov.enabled);
+                    }
+                    miuix_switch(ui, p, "ov_locked", &mut ov.locked, "锁定位置");
+                    miuix_switch(ui, p, "ov_exclude_cap", &mut ov.exclude_from_capture, "防录屏");
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if miuix_button(
                             ui,
                             p,
                             "应用并保存",
-                            Vec2::new(98.0, 30.0),
+                            Vec2::new(98.0, 28.0),
                             ButtonTone::Primary,
                             ButtonShape::Pill,
                             true,
@@ -990,16 +1349,11 @@ impl WatchGameApp {
                         {
                             save_requested = true;
                         }
-                        let preview_label = if ov.preview_mode {
-                            "停止桌面预览"
-                        } else {
-                            "一键桌面预览"
-                        };
                         if miuix_button(
                             ui,
                             p,
-                            preview_label,
-                            Vec2::new(104.0, 30.0),
+                            if ov.preview_mode { "停止预览" } else { "桌面预览" },
+                            Vec2::new(84.0, 28.0),
                             ButtonTone::Tonal,
                             ButtonShape::Pill,
                             true,
@@ -1009,25 +1363,6 @@ impl WatchGameApp {
                             ov.preview_mode = !ov.preview_mode;
                             preview_toggle = Some(ov.preview_mode);
                         }
-                    });
-                });
-
-                ui.add_space(10.0);
-                miuix_inset_box(ui, p, Margin::symmetric(14, 10), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(20.0, 8.0);
-                        if miuix_switch(ui, p, "ov_enabled", &mut ov.enabled, "启用浮窗").changed()
-                        {
-                            visible_toggle = Some(ov.enabled);
-                        }
-                        miuix_switch(ui, p, "ov_locked", &mut ov.locked, "锁定位置 (鼠标穿透)");
-                        miuix_switch(
-                            ui,
-                            p,
-                            "ov_exclude_cap",
-                            &mut ov.exclude_from_capture,
-                            "防录屏 (WDA_EXCLUDEFROMCAPTURE)",
-                        );
                     });
                 });
             });
@@ -1048,13 +1383,13 @@ impl WatchGameApp {
 
         let ov = &mut self.draft_config.overlay;
         let render_layout_card = |ui: &mut Ui, ov: &mut wg_core::config::OverlayConfig| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
+            miuix_card_min_height(ui, p, Margin::same(14), STUDIO_CARD_MIN_H, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
                 miuix_section_header(ui, p, "预设与定位", None);
-                ui.add_space(8.0);
 
                 ui.label(
                     RichText::new("布局预设")
-                        .font(regular_font(12.0))
+                        .font(regular_font(11.5))
                         .color(p.text_secondary),
                 );
                 let preset_opts = [
@@ -1065,10 +1400,10 @@ impl WatchGameApp {
                 ];
                 miuix_segmented(ui, p, "hud_preset_seg", &preset_opts, &mut ov.preset);
 
-                ui.add_space(10.0);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new("9 宫格锚点定位")
-                        .font(regular_font(12.0))
+                        .font(regular_font(11.5))
                         .color(p.text_secondary),
                 );
                 let anchors = [
@@ -1096,7 +1431,7 @@ impl WatchGameApp {
                                 for (c, &anchor) in row_anchors.iter().enumerate() {
                                     let sel = ov.anchor == anchor;
                                     let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(56.0, 34.0),
+                                        Vec2::new(56.0, 32.0),
                                         Sense::click(),
                                     );
                                     let bg = if sel {
@@ -1141,7 +1476,7 @@ impl WatchGameApp {
                         });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(4.0);
                 let ox_str = format!("{:.0} px", ov.offset_x);
                 miuix_slider(
                     ui,
@@ -1183,14 +1518,13 @@ impl WatchGameApp {
                     &opa_str,
                 );
 
-                ui.add_space(10.0);
-                miuix_divider(ui, p, 0.0);
-                ui.add_space(8.0);
-                miuix_section_header(ui, p, "全局热键", None);
                 ui.add_space(4.0);
+                miuix_divider(ui, p, 0.0);
+                ui.add_space(2.0);
+                miuix_section_header(ui, p, "全局热键", None);
                 egui::Grid::new("hotkey_grid")
                     .num_columns(2)
-                    .spacing([14.0, 8.0])
+                    .spacing([14.0, 6.0])
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new("显示/隐藏浮窗")
@@ -1230,14 +1564,14 @@ impl WatchGameApp {
         };
 
         let render_items_card = |ui: &mut Ui, ov: &mut wg_core::config::OverlayConfig| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
+            miuix_card_min_height(ui, p, Margin::same(14), STUDIO_CARD_MIN_H, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 miuix_section_header(ui, p, "监控项开关", None);
-                ui.add_space(8.0);
                 let items = &mut ov.items;
-                miuix_inset_box(ui, p, Margin::same(12), |ui| {
+                miuix_inset_box(ui, p, Margin::symmetric(12, 6), |ui| {
                     egui::Grid::new("hud_items_grid")
                         .num_columns(2)
-                        .spacing([20.0, 8.0])
+                        .spacing([18.0, 2.0])
                         .show(ui, |ui| {
                             miuix_switch(ui, p, "it_fps", &mut items.fps, "FPS 帧率");
                             miuix_switch(ui, p, "it_1l", &mut items.fps_1_low, "1% Low");
@@ -1280,9 +1614,8 @@ impl WatchGameApp {
                         });
                 });
 
-                ui.add_space(12.0);
+                ui.add_space(4.0);
                 miuix_section_header(ui, p, "阈值着色", None);
-                ui.add_space(6.0);
                 let col = &mut ov.colors;
                 let g_str = format!("{:.0}", col.fps_good_threshold);
                 miuix_slider(
@@ -1325,30 +1658,30 @@ impl WatchGameApp {
                     &tc_str,
                 );
 
-                ui.add_space(6.0);
+                ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
                     ui.label(
                         RichText::new("正常")
-                            .font(regular_font(12.0))
+                            .font(regular_font(11.5))
                             .color(p.text_secondary),
                     );
                     ui.color_edit_button_srgba_unmultiplied(&mut col.color_good);
                     ui.label(
                         RichText::new("警告")
-                            .font(regular_font(12.0))
+                            .font(regular_font(11.5))
                             .color(p.text_secondary),
                     );
                     ui.color_edit_button_srgba_unmultiplied(&mut col.color_warn);
                     ui.label(
                         RichText::new("危险")
-                            .font(regular_font(12.0))
+                            .font(regular_font(11.5))
                             .color(p.text_secondary),
                     );
                     ui.color_edit_button_srgba_unmultiplied(&mut col.color_crit);
                     ui.label(
                         RichText::new("背景")
-                            .font(regular_font(12.0))
+                            .font(regular_font(11.5))
                             .color(p.text_secondary),
                     );
                     ui.color_edit_button_srgba_unmultiplied(&mut col.bg_color);
@@ -1356,7 +1689,7 @@ impl WatchGameApp {
             });
         };
 
-        if avail >= 760.0 {
+        if avail >= 720.0 {
             ui.columns(2, |cols| {
                 render_layout_card(&mut cols[0], ov);
                 render_items_card(&mut cols[1], ov);
@@ -1372,7 +1705,7 @@ impl WatchGameApp {
         let avail = ui.available_width();
 
         let render_list = |this: &mut Self, ui: &mut Ui| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
+            miuix_card_min_height(ui, p, Margin::same(16), HISTORY_CARD_MIN_H, |ui| {
                 ui.horizontal(|ui| {
                     miuix_section_header(
                         ui,
@@ -1397,113 +1730,144 @@ impl WatchGameApp {
                     });
                 });
                 ui.add_space(8.0);
-                ScrollArea::vertical()
-                    .id_salt("history_list_scroll")
-                    .max_height(500.0)
-                    .show(ui, |ui| {
-                        if state.sessions.is_empty() {
-                            miuix_inset_box(ui, p, Margin::same(14), |ui| {
-                                ui.label(
-                                    RichText::new("暂无历史记录。运行白名单游戏或前往「系统自检与设置」启动模拟会话。")
+                if state.sessions.is_empty() {
+                    let empty_h = 468.0;
+                    Frame::new()
+                        .fill(p.bg_inset)
+                        .stroke(Stroke::new(1.0_f32, p.border_hairline))
+                        .corner_radius(CornerRadius::same(RADIUS_INNER))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(empty_h - 32.0);
+                            ui.centered_and_justified(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "暂无历史记录。\n运行白名单游戏，或前往「设置与更新 -> 常规与外观」启动模拟会话。",
+                                        )
                                         .font(regular_font(12.0))
                                         .color(p.text_tertiary),
+                                    )
+                                    .wrap(),
                                 );
                             });
-                        }
-                        for s in &state.sessions {
-                            let selected = this.selected_session_id == Some(s.id);
-                            let dt = DateTime::from_timestamp(s.start_time_unix, 0)
-                                .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string())
-                                .unwrap_or_else(|| "-".into());
-                            let reason_label = match s.end_reason {
-                                Some(SessionEndReason::ProcessExited) => "进程退出",
-                                Some(SessionEndReason::UserStopped) => "手动停止",
-                                Some(SessionEndReason::AppShutdown) => "程序关闭",
-                                Some(SessionEndReason::RecoveredAfterCrash) => "崩溃恢复",
-                                None => "进行中",
-                            };
-                            let fill = if selected {
-                                p.primary_soft
-                            } else {
-                                p.bg_inset
-                            };
-                            let stroke = if selected {
-                                p.primary_accent
-                            } else {
-                                p.border_hairline
-                            };
-                            let resp = Frame::new()
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0_f32, stroke))
-                                .corner_radius(CornerRadius::same(RADIUS_INNER))
-                                .inner_margin(Margin::symmetric(12, 9))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&s.exe_name)
-                                                .font(bold_font(12.5))
-                                                .color(if selected {
-                                                    p.primary_text
-                                                } else {
-                                                    p.text_primary
-                                                }),
-                                        );
-                                        if s.is_mock {
-                                            miuix_badge(
-                                                ui,
-                                                "模拟",
-                                                p.primary_text,
-                                                p.primary_soft,
+                        });
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("history_list_scroll")
+                        .max_height(468.0)
+                        .show(ui, |ui| {
+                            for s in &state.sessions {
+                                let selected = this.selected_session_id == Some(s.id);
+                                let dt = DateTime::from_timestamp(s.start_time_unix, 0)
+                                    .map(|t| {
+                                        t.with_timezone(&Local).format("%m-%d %H:%M").to_string()
+                                    })
+                                    .unwrap_or_else(|| "-".into());
+                                let reason_label = match s.end_reason {
+                                    Some(SessionEndReason::ProcessExited) => "进程退出",
+                                    Some(SessionEndReason::UserStopped) => "手动停止",
+                                    Some(SessionEndReason::AppShutdown) => "程序关闭",
+                                    Some(SessionEndReason::RecoveredAfterCrash) => "崩溃恢复",
+                                    None => "进行中",
+                                };
+                                let fill = if selected {
+                                    p.primary_soft
+                                } else {
+                                    p.bg_inset
+                                };
+                                let stroke = if selected {
+                                    p.primary_accent
+                                } else {
+                                    p.border_hairline
+                                };
+                                let resp = Frame::new()
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0_f32, stroke))
+                                    .corner_radius(CornerRadius::same(RADIUS_INNER))
+                                    .inner_margin(Margin::symmetric(12, 9))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(dt)
+                                                            .font(mono_font(10.5))
+                                                            .color(p.text_tertiary),
+                                                    );
+                                                    if s.is_mock {
+                                                        miuix_badge(
+                                                            ui,
+                                                            "模拟",
+                                                            p.primary_text,
+                                                            p.primary_soft,
+                                                        );
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&s.exe_name)
+                                                                        .font(bold_font(12.5))
+                                                                        .color(if selected {
+                                                                            p.primary_text
+                                                                        } else {
+                                                                            p.text_primary
+                                                                        }),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        },
+                                                    );
+                                                },
                                             );
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(dt)
-                                                        .font(mono_font(10.5))
-                                                        .color(p.text_tertiary),
-                                                );
-                                            },
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "时长 {} · 均帧 {:.1} · 1%L {:.1} · 0.1%L {:.1} · {} · {} 点",
+                                                    format_duration(s.duration_secs),
+                                                    s.avg_fps,
+                                                    s.fps_1_low,
+                                                    s.fps_01_low,
+                                                    reason_label,
+                                                    s.sample_count
+                                                ))
+                                                .font(mono_font(10.5))
+                                                .color(p.text_secondary),
+                                            )
+                                            .truncate(),
                                         );
-                                    });
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "时长 {} · 均帧 {:.1} · 1%L {:.1} · 0.1%L {:.1} · {} · {} 点",
-                                            format_duration(s.duration_secs),
-                                            s.avg_fps,
-                                            s.fps_1_low,
-                                            s.fps_01_low,
-                                            reason_label,
-                                            s.sample_count
-                                        ))
-                                        .font(mono_font(10.5))
-                                        .color(p.text_secondary),
-                                    );
-                                })
-                                .response;
-                            if ui
-                                .interact(
-                                    resp.rect,
-                                    ui.id().with(("sess", s.id)),
-                                    Sense::click(),
-                                )
-                                .clicked()
-                            {
-                                this.selected_session_id = Some(s.id);
-                                this.confirm_delete_id = None;
-                                this.client.send(UiCmd::LoadSessionDetail(s.id));
+                                    })
+                                    .response;
+                                if ui
+                                    .interact(
+                                        resp.rect,
+                                        ui.id().with(("sess", s.id)),
+                                        Sense::click(),
+                                    )
+                                    .clicked()
+                                {
+                                    this.selected_session_id = Some(s.id);
+                                    this.confirm_delete_id = None;
+                                    this.client.send(UiCmd::LoadSessionDetail(s.id));
+                                }
+                                ui.add_space(6.0);
                             }
-                            ui.add_space(6.0);
-                        }
-                    });
+                        });
+                }
             });
         };
 
         let render_detail = |this: &mut Self, ui: &mut Ui| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
+            miuix_card_min_height(ui, p, Margin::same(16), HISTORY_CARD_MIN_H, |ui| {
                 miuix_section_header(ui, p, "会话详情与多指标曲线", None);
                 ui.add_space(8.0);
                 if let Some(ref detail) = state.selected_detail {
@@ -1602,34 +1966,52 @@ impl WatchGameApp {
                     });
                     ui.add_space(8.0);
                     miuix_inset_box(ui, p, Margin::symmetric(12, 8), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "时长 {}  |  均帧 {:.1}  |  1% Low {:.1}  |  0.1% Low {:.1}  |  样本 {}",
-                                format_duration(sum.duration_secs),
-                                sum.avg_fps,
-                                sum.fps_1_low,
-                                sum.fps_01_low,
-                                detail.samples.len()
-                            ))
-                            .font(mono_font(11.5))
-                            .color(p.text_secondary),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "时长 {}  |  均帧 {:.1}  |  1% Low {:.1}  |  0.1% Low {:.1}  |  样本 {}",
+                                    format_duration(sum.duration_secs),
+                                    sum.avg_fps,
+                                    sum.fps_1_low,
+                                    sum.fps_01_low,
+                                    detail.samples.len()
+                                ))
+                                .font(mono_font(11.0))
+                                .color(p.text_secondary),
+                            )
+                            .truncate(),
                         );
                     });
                     ui.add_space(10.0);
-                    draw_session_multi_chart(ui, p, &detail.samples, 280.0);
+                    draw_session_multi_chart(ui, p, &detail.samples, 326.0);
                 } else {
-                    miuix_inset_box(ui, p, Margin::same(18), |ui| {
-                        ui.label(
-                            RichText::new("请在列表中选择一个历史会话，查看多指标时间曲线与导出选项。")
-                                .font(regular_font(12.0))
-                                .color(p.text_tertiary),
-                        );
-                    });
+                    let empty_h = 468.0;
+                    Frame::new()
+                        .fill(p.bg_inset)
+                        .stroke(Stroke::new(1.0_f32, p.border_hairline))
+                        .corner_radius(CornerRadius::same(RADIUS_INNER))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(empty_h - 32.0);
+                            ui.centered_and_justified(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "请在左侧列表中选择一个历史会话，\n查看多指标时间曲线与 CSV/JSON 导出。",
+                                        )
+                                        .font(regular_font(12.0))
+                                        .color(p.text_tertiary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
                 }
             });
         };
 
-        if avail >= 760.0 {
+        if avail >= 720.0 {
             ui.columns(2, |cols| {
                 render_list(self, &mut cols[0]);
                 render_detail(self, &mut cols[1]);
@@ -1645,41 +2027,47 @@ impl WatchGameApp {
         let mut save_requested = false;
         let prev_subtab = self.game_list_subtab;
 
-        miuix_card(ui, p, Margin::same(16), |ui| {
+        // 顶部单行分段胶囊 + 操作按钮
+        miuix_card(ui, p, Margin::symmetric(14, 10), |ui| {
             ui.horizontal_wrapped(|ui| {
-                miuix_section_header(
-                    ui,
-                    p,
-                    "游戏名单与进程",
-                    Some("精确匹配防误判，Top-30 按需扫描"),
-                );
-                if self.game_list_subtab != GameListTab::TopProcesses {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let opts = [
+                    ("白名单", GameListTab::Whitelist),
+                    ("自定义路径", GameListTab::CustomPaths),
+                    ("黑名单", GameListTab::Blacklist),
+                    ("Top-30 进程", GameListTab::TopProcesses),
+                ];
+                miuix_segmented(ui, p, "games_subtab_seg", &opts, &mut self.game_list_subtab);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.game_list_subtab == GameListTab::TopProcesses {
                         if miuix_button(
                             ui,
                             p,
-                            "保存名单",
-                            Vec2::new(88.0, 30.0),
-                            ButtonTone::Primary,
+                            "立即刷新",
+                            Vec2::new(82.0, 28.0),
+                            ButtonTone::Tonal,
                             ButtonShape::Pill,
                             true,
                         )
                         .clicked()
                         {
-                            save_requested = true;
+                            self.client.send(UiCmd::RefreshProcesses);
                         }
-                    });
-                }
+                    } else if miuix_button(
+                        ui,
+                        p,
+                        "保存名单",
+                        Vec2::new(88.0, 28.0),
+                        ButtonTone::Primary,
+                        ButtonShape::Pill,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        save_requested = true;
+                    }
+                });
             });
-            ui.add_space(10.0);
-
-            let opts = [
-                ("白名单", GameListTab::Whitelist),
-                ("自定义路径", GameListTab::CustomPaths),
-                ("黑名单", GameListTab::Blacklist),
-                ("Top-30 进程", GameListTab::TopProcesses),
-            ];
-            miuix_segmented(ui, p, "games_subtab_seg", &opts, &mut self.game_list_subtab);
         });
 
         if self.game_list_subtab != prev_subtab {
@@ -1691,7 +2079,7 @@ impl WatchGameApp {
         match self.game_list_subtab {
             GameListTab::Whitelist | GameListTab::CustomPaths | GameListTab::Blacklist => {
                 let gd = &mut self.draft_config.game_detection;
-                miuix_card(ui, p, Margin::same(16), |ui| {
+                miuix_card_min_height(ui, p, Margin::same(16), GAMES_CARD_MIN_H, |ui| {
                     miuix_switch(
                         ui,
                         p,
@@ -1767,7 +2155,7 @@ impl WatchGameApp {
                     miuix_inset_box(ui, p, Margin::same(10), |ui| {
                         ScrollArea::vertical()
                             .id_salt(id_salt)
-                            .max_height(320.0)
+                            .max_height(352.0)
                             .show(ui, |ui| {
                                 if list.is_empty() {
                                     ui.label(
@@ -1779,15 +2167,6 @@ impl WatchGameApp {
                                 let mut remove_idx = None;
                                 for (i, item) in list.iter().enumerate() {
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(item)
-                                                .font(mono_font(12.0))
-                                                .color(if warn_style {
-                                                    p.status_warn_text
-                                                } else {
-                                                    p.text_primary
-                                                }),
-                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -1804,6 +2183,25 @@ impl WatchGameApp {
                                                 {
                                                     remove_idx = Some(i);
                                                 }
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(item)
+                                                                    .font(mono_font(12.0))
+                                                                    .color(if warn_style {
+                                                                        p.status_warn_text
+                                                                    } else {
+                                                                        p.text_primary
+                                                                    }),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
                                             },
                                         );
                                     });
@@ -1819,101 +2217,437 @@ impl WatchGameApp {
                 });
             }
             GameListTab::TopProcesses => {
-                miuix_card(ui, p, Margin::same(16), |ui| {
-                    ui.horizontal(|ui| {
-                        miuix_section_header(
-                            ui,
-                            p,
-                            "按需 Top-30 进程监控",
-                            Some("切离本页签或关闭窗口后立即停扫"),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if miuix_button(
-                                ui,
-                                p,
-                                "立即刷新",
-                                Vec2::new(78.0, 28.0),
-                                ButtonTone::Tonal,
-                                ButtonShape::Pill,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.client.send(UiCmd::RefreshProcesses);
-                            }
-                        });
-                    });
+                let mut add_to_whitelist: Option<String> = None;
+                miuix_card_min_height(ui, p, Margin::same(16), GAMES_CARD_MIN_H, |ui| {
+                    miuix_section_header(
+                        ui,
+                        p,
+                        "按需 Top-30 进程监控",
+                        Some("切离本页签或关闭窗口后立即停扫"),
+                    );
                     ui.add_space(8.0);
                     miuix_inset_box(ui, p, Margin::same(10), |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("proc_scroll")
-                            .max_height(380.0)
-                            .show(ui, |ui| {
-                                if state.top_processes.is_empty() {
-                                    ui.label(
-                                        RichText::new("正在采集进程快照，或点击「立即刷新」…")
-                                            .font(regular_font(12.0))
-                                            .color(p.text_tertiary),
+                        // 固定列头 + 可滚动数据行，避免宽窄屏挤压错位
+                        let row_w = ui.available_width();
+                        let col_pid = 64.0_f32;
+                        let col_cpu = 70.0_f32;
+                        let col_mem = 88.0_f32;
+                        let col_thr = 56.0_f32;
+                        let col_act = 92.0_f32;
+                        let fixed_sum = col_pid + col_cpu + col_mem + col_thr + col_act + 40.0;
+                        let col_name = (row_w - fixed_sum).max(140.0);
+
+                        let draw_header = |ui: &mut Ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                for (txt, w) in [
+                                    ("PID", col_pid),
+                                    ("进程名", col_name),
+                                    ("CPU%", col_cpu),
+                                    ("内存 (MB)", col_mem),
+                                    ("线程", col_thr),
+                                    ("操作", col_act),
+                                ] {
+                                    ui.add_sized(
+                                        Vec2::new(w, 22.0),
+                                        egui::Label::new(
+                                            RichText::new(txt)
+                                                .font(bold_font(11.5))
+                                                .color(p.text_secondary),
+                                        ),
                                     );
-                                } else {
-                                    egui::Grid::new("proc_table")
-                                        .striped(true)
-                                        .spacing([22.0, 6.0])
-                                        .show(ui, |ui| {
-                                            for hdr in ["PID", "进程名", "CPU%", "内存 (MB)", "线程"]
-                                            {
-                                                ui.label(
-                                                    RichText::new(hdr)
-                                                        .font(bold_font(11.5))
-                                                        .color(p.text_secondary),
-                                                );
-                                            }
-                                            ui.end_row();
-                                            for proc_entry in &state.top_processes {
-                                                ui.label(
-                                                    RichText::new(proc_entry.pid.to_string())
-                                                        .font(mono_font(11.5))
-                                                        .color(p.text_secondary),
-                                                );
-                                                ui.label(
-                                                    RichText::new(&proc_entry.name)
-                                                        .font(mono_font(11.5))
-                                                        .color(p.text_primary),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{:.1}%",
-                                                        proc_entry.cpu_pct
-                                                    ))
-                                                    .font(mono_font(11.5))
-                                                    .color(p.primary_text),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{:.1}",
-                                                        proc_entry.memory_mb
-                                                    ))
-                                                    .font(mono_font(11.5))
-                                                    .color(p.text_primary),
-                                                );
-                                                ui.label(
-                                                    RichText::new(
-                                                        proc_entry.thread_count.to_string(),
-                                                    )
-                                                    .font(mono_font(11.5))
-                                                    .color(p.text_secondary),
-                                                );
-                                                ui.end_row();
-                                            }
-                                        });
                                 }
                             });
+                            miuix_divider(ui, p, 0.0);
+                        };
+
+                        if state.top_processes.is_empty() {
+                            ui.label(
+                                RichText::new("正在采集进程快照，或点击右上角「立即刷新」…")
+                                    .font(regular_font(12.0))
+                                    .color(p.text_tertiary),
+                            );
+                        } else {
+                            draw_header(ui);
+                            ScrollArea::vertical()
+                                .id_salt("proc_scroll")
+                                .max_height(408.0)
+                                .show(ui, |ui| {
+                                    for (idx, proc_entry) in state.top_processes.iter().enumerate()
+                                    {
+                                        let bg = if idx % 2 == 1 {
+                                            if p.is_dark {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 8)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(15, 23, 42, 7)
+                                            }
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        Frame::new()
+                                            .fill(bg)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(0, 3))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    ui.add_sized(
+                                                        Vec2::new(col_pid, 24.0),
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                proc_entry.pid.to_string(),
+                                                            )
+                                                            .font(mono_font(11.5))
+                                                            .color(p.text_secondary),
+                                                        ),
+                                                    );
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(col_name, 24.0),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&proc_entry.name)
+                                                                        .font(mono_font(11.5))
+                                                                        .color(p.text_primary),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        },
+                                                    );
+                                                    ui.add_sized(
+                                                        Vec2::new(col_cpu, 24.0),
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "{:.1}%",
+                                                                proc_entry.cpu_pct
+                                                            ))
+                                                            .font(mono_font(11.5))
+                                                            .color(p.primary_text),
+                                                        ),
+                                                    );
+                                                    ui.add_sized(
+                                                        Vec2::new(col_mem, 24.0),
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "{:.1}",
+                                                                proc_entry.memory_mb
+                                                            ))
+                                                            .font(mono_font(11.5))
+                                                            .color(p.text_primary),
+                                                        ),
+                                                    );
+                                                    ui.add_sized(
+                                                        Vec2::new(col_thr, 24.0),
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                proc_entry.thread_count.to_string(),
+                                                            )
+                                                            .font(mono_font(11.5))
+                                                            .color(p.text_secondary),
+                                                        ),
+                                                    );
+                                                    let already_in = self
+                                                        .draft_config
+                                                        .game_detection
+                                                        .whitelist_exes
+                                                        .iter()
+                                                        .any(|x| {
+                                                            x.eq_ignore_ascii_case(&proc_entry.name)
+                                                        });
+                                                    if already_in {
+                                                        miuix_button(
+                                                            ui,
+                                                            p,
+                                                            "已添加",
+                                                            Vec2::new(col_act - 6.0, 22.0),
+                                                            ButtonTone::Secondary,
+                                                            ButtonShape::Pill,
+                                                            false,
+                                                        );
+                                                    } else if miuix_button(
+                                                        ui,
+                                                        p,
+                                                        "+ 白名单",
+                                                        Vec2::new(col_act - 6.0, 22.0),
+                                                        ButtonTone::Tonal,
+                                                        ButtonShape::Pill,
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        add_to_whitelist =
+                                                            Some(proc_entry.name.clone());
+                                                    }
+                                                });
+                                            });
+                                    }
+                                });
+                        }
                     });
                 });
+
+                if let Some(exe_raw) = add_to_whitelist {
+                    let exe = exe_raw.trim();
+                    if !exe.is_empty()
+                        && !self
+                            .draft_config
+                            .game_detection
+                            .whitelist_exes
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(exe))
+                    {
+                        self.draft_config
+                            .game_detection
+                            .whitelist_exes
+                            .push(exe.to_string());
+                        self.client
+                            .send(UiCmd::SaveConfigQuiet(Box::new(self.draft_config.clone())));
+                        self.show_local_toast(format!("已将 {exe} 加入白名单"), false);
+                    }
+                }
             }
         }
 
         if save_requested {
+            self.client
+                .send(UiCmd::SaveConfig(Box::new(self.draft_config.clone())));
+        }
+    }
+
+    fn render_settings_and_updates(&mut self, ui: &mut Ui, p: &MiuixPalette, state: &UiSharedState) {
+        let prev_sub = self.settings_subtab;
+
+        // 顶部分段胶囊栏：拆解为 3 个清爽独立视图，终结超长杂烩页
+        miuix_card(ui, p, Margin::symmetric(14, 10), |ui| {
+            let opts = [
+                ("常规与外观", SettingsSubTab::General),
+                ("软件更新与关于", SettingsSubTab::Updates),
+                ("资源自检", SettingsSubTab::SelfCheck),
+            ];
+            miuix_segmented(ui, p, "settings_subtab_seg", &opts, &mut self.settings_subtab);
+        });
+
+        if self.settings_subtab != prev_sub {
+            match self.settings_subtab {
+                SettingsSubTab::Updates => self.client.send(UiCmd::GetUpdateState),
+                SettingsSubTab::SelfCheck => self.client.send(UiCmd::RefreshStorageStats),
+                SettingsSubTab::General => {}
+            }
+        }
+
+        ui.add_space(10.0);
+
+        match self.settings_subtab {
+            SettingsSubTab::General => self.render_settings_general(ui, p, state),
+            SettingsSubTab::Updates => self.render_update_card(ui, p, state),
+            SettingsSubTab::SelfCheck => self.render_self_check(ui, p, state),
+        }
+    }
+
+    fn render_settings_general(&mut self, ui: &mut Ui, p: &MiuixPalette, state: &UiSharedState) {
+        let avail = ui.available_width();
+        let mut save_settings = false;
+        let mut theme_changed_quiet = false;
+
+        let mut render_settings = |ui: &mut Ui, g: &mut wg_core::config::GeneralConfig| {
+            miuix_card_min_height(ui, p, Margin::same(16), SETTINGS_CARD_MIN_H, |ui| {
+                miuix_section_header(ui, p, "外观、采样与启动", None);
+                ui.add_space(8.0);
+
+                miuix_setting_row(ui, p, "界面外观", Some("即时切换云白浅色与曜石深色"), |ui| {
+                    let opts = [
+                        ("跟随系统", ThemeMode::Auto),
+                        ("云白浅色", ThemeMode::Light),
+                        ("曜石深色", ThemeMode::Dark),
+                    ];
+                    if miuix_segmented(ui, p, "diag_theme_seg", &opts, &mut g.theme_mode) {
+                        theme_changed_quiet = true;
+                    }
+                });
+                ui.add_space(8.0);
+                miuix_divider(ui, p, 0.0);
+                ui.add_space(8.0);
+
+                let mut interval_f = g.sample_interval_ms as f32;
+                let interval_str = format!("{} ms", g.sample_interval_ms);
+                if miuix_slider(
+                    ui,
+                    p,
+                    "采样周期",
+                    &mut interval_f,
+                    250.0..=5000.0,
+                    p.primary_accent,
+                    &interval_str,
+                )
+                .changed()
+                {
+                    g.sample_interval_ms = (interval_f / 50.0).round() as u64 * 50;
+                }
+
+                let mut slow_f = g.slow_sensor_interval_secs as f32;
+                let slow_str = format!("{} s", g.slow_sensor_interval_secs);
+                if miuix_slider(
+                    ui,
+                    p,
+                    "慢总线周期",
+                    &mut slow_f,
+                    5.0..=120.0,
+                    p.primary_accent,
+                    &slow_str,
+                )
+                .changed()
+                {
+                    g.slow_sensor_interval_secs = slow_f.round() as u64;
+                }
+
+                ui.add_space(8.0);
+                miuix_switch(
+                    ui,
+                    p,
+                    "gen_sleep",
+                    &mut g.idle_sleep_enabled,
+                    "托盘空闲自动降频休眠",
+                );
+                miuix_switch(
+                    ui,
+                    p,
+                    "gen_procsnap",
+                    &mut g.record_process_snapshots,
+                    "游戏中每 60s 记录 Top 进程快照",
+                );
+                miuix_switch(
+                    ui,
+                    p,
+                    "gen_autostart",
+                    &mut g.autostart,
+                    "开机自启动 (最小化到托盘)",
+                );
+
+                ui.add_space(12.0);
+                if miuix_button(
+                    ui,
+                    p,
+                    "保存设置",
+                    Vec2::new(92.0, 30.0),
+                    ButtonTone::Primary,
+                    ButtonShape::Pill,
+                    true,
+                )
+                .clicked()
+                {
+                    save_settings = true;
+                }
+            });
+        };
+
+        let render_mock = |ui: &mut Ui, mock_name: &mut String, client: &UiIpcClient| {
+            miuix_card_min_height(ui, p, Margin::same(16), SETTINGS_CARD_MIN_H, |ui| {
+                miuix_section_header(ui, p, "联调与守护控制", None);
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "无需启动游戏即可触发模拟会话，验证浮窗预览、实时曲线与 SQLite 落库导出。",
+                    )
+                    .font(regular_font(12.0))
+                    .color(p.text_secondary),
+                );
+                ui.add_space(12.0);
+                miuix_inset_box(ui, p, Margin::same(12), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("模拟进程名")
+                                .font(regular_font(12.0))
+                                .color(p.text_secondary),
+                        );
+                        let w = (ui.available_width() - 8.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(mock_name)
+                                .desired_width(w)
+                                .font(mono_font(12.0)),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    let is_mock_running = state
+                        .snapshot
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|s| s.is_mock);
+                    if !is_mock_running {
+                        if miuix_button(
+                            ui,
+                            p,
+                            "启动模拟会话",
+                            Vec2::new(112.0, 30.0),
+                            ButtonTone::Tonal,
+                            ButtonShape::Pill,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            client.send(UiCmd::StartMockSession(mock_name.clone()));
+                        }
+                    } else if miuix_button(
+                        ui,
+                        p,
+                        "停止模拟会话",
+                        Vec2::new(112.0, 30.0),
+                        ButtonTone::Secondary,
+                        ButtonShape::Pill,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        client.send(UiCmd::StopMockSession);
+                    }
+                });
+
+                ui.add_space(14.0);
+                miuix_divider(ui, p, 0.0);
+                ui.add_space(12.0);
+
+                miuix_setting_row(
+                    ui,
+                    p,
+                    "后台守护进程",
+                    Some("终止 WatchGame 常驻采集与托盘服务"),
+                    |ui| {
+                        if miuix_button(
+                            ui,
+                            p,
+                            "退出后台守护进程",
+                            Vec2::new(126.0, 30.0),
+                            ButtonTone::Danger,
+                            ButtonShape::Pill,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            client.send(UiCmd::ShutdownDaemon);
+                        }
+                    },
+                );
+            });
+        };
+
+        if avail >= 720.0 {
+            ui.columns(2, |cols| {
+                render_settings(&mut cols[0], &mut self.draft_config.general);
+                render_mock(&mut cols[1], &mut self.mock_exe_name, &self.client);
+            });
+        } else {
+            render_settings(ui, &mut self.draft_config.general);
+            ui.add_space(10.0);
+            render_mock(ui, &mut self.mock_exe_name, &self.client);
+        }
+
+        if theme_changed_quiet {
+            self.client
+                .send(UiCmd::SaveConfigQuiet(Box::new(self.draft_config.clone())));
+        }
+        if save_settings {
             self.client
                 .send(UiCmd::SaveConfig(Box::new(self.draft_config.clone())));
         }
@@ -1932,14 +2666,14 @@ impl WatchGameApp {
         );
         let is_ready = matches!(status, Some(UpdateStatus::ReadyToInstall { .. }));
 
-        miuix_card(ui, p, Margin::same(16), |ui| {
+        miuix_card_min_height(ui, p, Margin::same(16), SETTINGS_CARD_MIN_H, |ui| {
             ui.horizontal_wrapped(|ui| {
                 miuix_brand_logo(ui, p, 40.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("软件更新与关于")
+                            RichText::new("WatchGame")
                                 .font(bold_font(15.0))
                                 .color(p.text_primary),
                         );
@@ -2037,9 +2771,8 @@ impl WatchGameApp {
                 });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Status chip + details
             match status {
                 None | Some(UpdateStatus::Idle) => {
                     miuix_status_chip(
@@ -2196,7 +2929,7 @@ impl WatchGameApp {
                 }
             }
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
@@ -2273,310 +3006,88 @@ impl WatchGameApp {
         });
     }
 
-    fn render_diagnostics(&mut self, ui: &mut Ui, p: &MiuixPalette, state: &UiSharedState) {
+    fn render_self_check(&self, ui: &mut Ui, p: &MiuixPalette, state: &UiSharedState) {
         let diag = &state.snapshot.diagnostics;
         let avail = ui.available_width();
-        let is_update_ready = matches!(
-            state.update_state.as_ref().map(|s| &s.status),
-            Some(UpdateStatus::ReadyToInstall { .. })
-        );
 
-        miuix_card(ui, p, Margin::same(16), |ui| {
-            miuix_section_header(ui, p, "WatchGame 自身资源与句柄自检", None);
-            ui.add_space(8.0);
-
-            let kpis = [
-                (
-                    "当前句柄数",
-                    format!("{}", diag.handle_count),
-                    format!("基线 {} · 差值 {:+}", diag.handle_baseline, diag.handle_delta),
-                    p.primary_text,
-                    if diag.handle_delta > 15 {
-                        p.status_warn_text
-                    } else {
-                        p.status_ok_text
-                    },
+        let kpis = [
+            (
+                "当前句柄数",
+                format!("{}", diag.handle_count),
+                format!("基线 {} · 差值 {:+}", diag.handle_baseline, diag.handle_delta),
+                p.primary_text,
+                if diag.handle_delta > 15 {
+                    p.status_warn_text
+                } else {
+                    p.status_ok_text
+                },
+            ),
+            (
+                "内存占用",
+                format!("{:.1} MB", diag.working_set_mb),
+                format!("私有 {:.1} MB", diag.private_mb),
+                p.text_primary,
+                p.text_secondary,
+            ),
+            (
+                "自身 CPU / 权限",
+                format!("{:.2}%", diag.cpu_pct),
+                format!(
+                    "{} · 运行 {}",
+                    if diag.is_elevated { "管理员" } else { "标准用户" },
+                    format_duration(diag.uptime_secs)
                 ),
-                (
-                    "内存占用",
-                    format!("{:.1} MB", diag.working_set_mb),
-                    format!("私有 {:.1} MB", diag.private_mb),
-                    p.text_primary,
-                    p.text_secondary,
-                ),
-                (
-                    "自身 CPU / 权限",
-                    format!("{:.2}%", diag.cpu_pct),
-                    format!(
-                        "{} · 运行 {}",
-                        if diag.is_elevated { "管理员" } else { "标准用户" },
-                        format_duration(diag.uptime_secs)
-                    ),
-                    p.status_ok_text,
-                    p.text_secondary,
-                ),
-                (
-                    "SQLite 存储",
-                    state
-                        .storage_stats
-                        .as_ref()
-                        .map(|st| format_bytes(st.db_size_bytes))
-                        .unwrap_or_else(|| "--".to_string()),
-                    state
-                        .storage_stats
-                        .as_ref()
-                        .map(|st| format!("{} 会话 · {} 样本", st.session_count, st.sample_count))
-                        .unwrap_or_else(|| "等待统计…".to_string()),
-                    p.primary_text,
-                    p.text_secondary,
-                ),
-            ];
-
-            if avail >= 580.0 {
-                ui.columns(4, |cols| {
-                    for (idx, (label, val, sub, vc, sc)) in kpis.iter().enumerate() {
-                        miuix_inset_box(&mut cols[idx], p, Margin::symmetric(12, 10), |ui| {
-                            ui.label(
-                                RichText::new(*label)
-                                    .font(regular_font(10.5))
-                                    .color(p.text_tertiary),
-                            );
-                            ui.label(
-                                RichText::new(val)
-                                    .font(mono_font(21.0))
-                                    .strong()
-                                    .color(*vc),
-                            );
-                            ui.label(RichText::new(sub).font(mono_font(10.0)).color(*sc));
-                        });
-                    }
-                });
-            } else {
-                ui.columns(2, |cols| {
-                    for (idx, (label, val, sub, vc, sc)) in kpis.iter().enumerate() {
-                        let col_idx = idx % 2;
-                        if idx >= 2 {
-                            cols[col_idx].add_space(6.0);
-                        }
-                        miuix_inset_box(&mut cols[col_idx], p, Margin::symmetric(12, 10), |ui| {
-                            ui.label(
-                                RichText::new(*label)
-                                    .font(regular_font(10.5))
-                                    .color(p.text_tertiary),
-                            );
-                            ui.label(
-                                RichText::new(val)
-                                    .font(mono_font(21.0))
-                                    .strong()
-                                    .color(*vc),
-                            );
-                            ui.label(RichText::new(sub).font(mono_font(10.0)).color(*sc));
-                        });
-                    }
-                });
-            }
-
-            ui.add_space(10.0);
-            draw_handle_chart(ui, p, &diag.history, diag.handle_baseline, 134.0);
-        });
-
-        ui.add_space(10.0);
-
-        let mut save_settings = false;
-        let mut theme_changed_quiet = false;
-
-        let mut render_settings = |ui: &mut Ui, g: &mut wg_core::config::GeneralConfig| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
-                miuix_section_header(ui, p, "常规与外观设置", None);
-                ui.add_space(8.0);
-
-                miuix_setting_row(ui, p, "界面外观", Some("即时切换云白浅色与曜石深色"), |ui| {
-                    let opts = [
-                        ("跟随系统", ThemeMode::Auto),
-                        ("云白浅色", ThemeMode::Light),
-                        ("曜石深色", ThemeMode::Dark),
-                    ];
-                    if miuix_segmented(ui, p, "diag_theme_seg", &opts, &mut g.theme_mode) {
-                        theme_changed_quiet = true;
-                    }
-                });
-                ui.add_space(8.0);
-                miuix_divider(ui, p, 0.0);
-                ui.add_space(8.0);
-
-                let mut interval_f = g.sample_interval_ms as f32;
-                let interval_str = format!("{} ms", g.sample_interval_ms);
-                if miuix_slider(
-                    ui,
-                    p,
-                    "采样周期",
-                    &mut interval_f,
-                    250.0..=5000.0,
-                    p.primary_accent,
-                    &interval_str,
-                )
-                .changed()
-                {
-                    g.sample_interval_ms = (interval_f / 50.0).round() as u64 * 50;
-                }
-
-                let mut slow_f = g.slow_sensor_interval_secs as f32;
-                let slow_str = format!("{} s", g.slow_sensor_interval_secs);
-                if miuix_slider(
-                    ui,
-                    p,
-                    "慢总线周期",
-                    &mut slow_f,
-                    5.0..=120.0,
-                    p.primary_accent,
-                    &slow_str,
-                )
-                .changed()
-                {
-                    g.slow_sensor_interval_secs = slow_f.round() as u64;
-                }
-
-                ui.add_space(6.0);
-                miuix_switch(
-                    ui,
-                    p,
-                    "gen_sleep",
-                    &mut g.idle_sleep_enabled,
-                    "托盘空闲自动降频休眠",
-                );
-                miuix_switch(
-                    ui,
-                    p,
-                    "gen_procsnap",
-                    &mut g.record_process_snapshots,
-                    "游戏中每 60s 记录 Top 进程快照",
-                );
-                miuix_switch(
-                    ui,
-                    p,
-                    "gen_autostart",
-                    &mut g.autostart,
-                    "开机自启动 (最小化到托盘)",
-                );
-
-                ui.add_space(10.0);
-                if miuix_button(
-                    ui,
-                    p,
-                    "保存设置",
-                    Vec2::new(92.0, 30.0),
-                    if is_update_ready {
-                        ButtonTone::Tonal
-                    } else {
-                        ButtonTone::Primary
-                    },
-                    ButtonShape::Pill,
-                    true,
-                )
-                .clicked()
-                {
-                    save_settings = true;
-                }
-            });
-        };
-
-        let render_mock = |ui: &mut Ui, mock_name: &mut String, client: &UiIpcClient| {
-            miuix_card(ui, p, Margin::same(16), |ui| {
-                miuix_section_header(ui, p, "联调与模拟测试", None);
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("无需启动游戏即可触发模拟会话，验证浮窗预览、实时曲线与 SQLite 落库导出。")
-                        .font(regular_font(12.0))
-                        .color(p.text_secondary),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("模拟进程名")
-                            .font(regular_font(12.0))
-                            .color(p.text_secondary),
-                    );
-                    let w = (ui.available_width() - 8.0).max(120.0);
-                    ui.add(
-                        egui::TextEdit::singleline(mock_name)
-                            .desired_width(w)
-                            .font(mono_font(12.0)),
-                    );
-                });
-                ui.add_space(10.0);
-                let is_mock_running = state
-                    .snapshot
-                    .active_session
+                p.status_ok_text,
+                p.text_secondary,
+            ),
+            (
+                "SQLite 存储",
+                state
+                    .storage_stats
                     .as_ref()
-                    .is_some_and(|s| s.is_mock);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    if !is_mock_running {
-                        if miuix_button(
-                            ui,
-                            p,
-                            "启动模拟会话",
-                            Vec2::new(112.0, 30.0),
-                            ButtonTone::Tonal,
-                            ButtonShape::Pill,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            client.send(UiCmd::StartMockSession(mock_name.clone()));
-                        }
-                    } else if miuix_button(
-                        ui,
-                        p,
-                        "停止模拟会话",
-                        Vec2::new(112.0, 30.0),
-                        ButtonTone::Secondary,
-                        ButtonShape::Pill,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        client.send(UiCmd::StopMockSession);
-                    }
-                    if miuix_button(
-                        ui,
-                        p,
-                        "退出后台守护进程",
-                        Vec2::new(124.0, 30.0),
-                        ButtonTone::Danger,
-                        ButtonShape::Pill,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        client.send(UiCmd::ShutdownDaemon);
-                    }
-                });
-            });
-        };
+                    .map(|st| format_bytes(st.db_size_bytes))
+                    .unwrap_or_else(|| "--".to_string()),
+                state
+                    .storage_stats
+                    .as_ref()
+                    .map(|st| format!("{} 会话 · {} 样本", st.session_count, st.sample_count))
+                    .unwrap_or_else(|| "等待统计…".to_string()),
+                p.primary_text,
+                p.text_secondary,
+            ),
+        ];
 
-        if avail >= 760.0 {
-            ui.columns(2, |cols| {
-                render_settings(&mut cols[0], &mut self.draft_config.general);
-                render_mock(&mut cols[1], &mut self.mock_exe_name, &self.client);
+        // 4 个等高 KPI 砖块（统一 80.0）
+        if avail >= 580.0 {
+            ui.columns(4, |cols| {
+                for (i, (label, val, sub, vc, sc)) in kpis.iter().enumerate() {
+                    miuix_kpi_tile(&mut cols[i], p, label, val, sub, *vc, *sc, SELF_CHECK_KPI_H);
+                }
             });
         } else {
-            render_settings(ui, &mut self.draft_config.general);
-            ui.add_space(10.0);
-            render_mock(ui, &mut self.mock_exe_name, &self.client);
-        }
-
-        if theme_changed_quiet {
-            self.client
-                .send(UiCmd::SaveConfigQuiet(Box::new(self.draft_config.clone())));
-        }
-        if save_settings {
-            self.client
-                .send(UiCmd::SaveConfig(Box::new(self.draft_config.clone())));
+            ui.columns(2, |cols| {
+                for (i, (label, val, sub, vc, sc)) in kpis.iter().enumerate() {
+                    let c = i % 2;
+                    if i >= 2 {
+                        cols[c].add_space(8.0);
+                    }
+                    miuix_kpi_tile(&mut cols[c], p, label, val, sub, *vc, *sc, SELF_CHECK_KPI_H);
+                }
+            });
         }
 
         ui.add_space(10.0);
-        self.render_update_card(ui, p, state);
+
+        miuix_card_min_height(ui, p, Margin::same(16), 280.0, |ui| {
+            miuix_section_header(
+                ui,
+                p,
+                "句柄零泄漏趋势",
+                Some("持续监测 WatchGame 自身进程句柄基线偏移"),
+            );
+            ui.add_space(10.0);
+            draw_handle_chart(ui, p, &diag.history, diag.handle_baseline, 212.0);
+        });
     }
 }
 
@@ -2670,19 +3181,39 @@ impl eframe::App for WatchGameApp {
                 sync_window_dwm_theme(&self.hwnd_cache, WINDOW_TITLE, &palette);
         }
 
-        egui::SidePanel::left("wg_sidebar")
+        // 侧边栏：柔和云白/曜石三层色阶，无四周硬边框，仅右侧 1px 细分隔线
+        let sidebar_resp = egui::SidePanel::left("wg_sidebar")
             .resizable(false)
             .exact_width(196.0)
             .frame(
                 Frame::new()
-                    .fill(palette.bg_surface)
-                    .stroke(Stroke::new(1.0_f32, palette.border_hairline))
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::NONE)
                     .inner_margin(Margin::same(12)),
             )
             .show(ctx, |ui| self.render_sidebar(ui, &palette, &state));
+        let sb_rect = sidebar_resp.response.rect;
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("wg_sidebar_right_hairline"),
+        ))
+        .line_segment(
+            [
+                Pos2::new(sb_rect.right() - 0.5, sb_rect.top()),
+                Pos2::new(sb_rect.right() - 0.5, sb_rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, palette.border_hairline),
+        );
 
+        // 统一 56px 上下文页面头：融入画布背景，5 页 100% 稳定锚点
         egui::TopBottomPanel::top("wg_topbar")
-            .frame(Frame::NONE)
+            .exact_height(56.0)
+            .frame(
+                Frame::new()
+                    .fill(palette.bg_canvas)
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::symmetric(14, 0)),
+            )
             .show(ctx, |ui| self.render_header(ui, &palette, &state));
 
         if self.is_low_il {
@@ -2691,7 +3222,7 @@ impl eframe::App for WatchGameApp {
                     Frame::new()
                         .fill(palette.status_warn_soft)
                         .stroke(Stroke::new(1.0_f32, palette.status_warn))
-                        .inner_margin(Margin::symmetric(14, 7)),
+                        .inner_margin(Margin::symmetric(14, 6)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -2707,7 +3238,7 @@ impl eframe::App for WatchGameApp {
                             RichText::new(
                                 "当前位于低完整性目录（Low IL），已自动切换单进程前台模式（系统托盘不可用）。如需后台托盘常驻，请运行 %LOCALAPPDATA%\\WatchGame\\WatchGame.exe 或复制到常规目录。",
                             )
-                            .font(regular_font(12.0))
+                            .font(regular_font(11.5))
                             .color(palette.status_warn_text),
                         );
                     });
@@ -2730,11 +3261,12 @@ impl eframe::App for WatchGameApp {
                         Tab::GamesAndProcesses => {
                             self.render_games_and_processes(ui, &palette, &state)
                         }
-                        Tab::Diagnostics => self.render_diagnostics(ui, &palette, &state),
+                        Tab::SettingsAndUpdates => {
+                            self.render_settings_and_updates(ui, &palette, &state)
+                        }
                     });
             });
 
-        // Show latest toast (local UI toast takes precedence if newer).
         let active_toast = match (&self.local_toast, &state.toast) {
             (Some(a), Some(b)) => {
                 if a.2 >= b.2 {

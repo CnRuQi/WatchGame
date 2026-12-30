@@ -31,6 +31,7 @@ pub const RADIUS_SMALL: u8 = 8;
 pub struct MiuixPalette {
     pub is_dark: bool,
     pub bg_canvas: Color32,
+    pub bg_sidebar: Color32,
     pub bg_surface: Color32,
     pub bg_elevated: Color32,
     pub bg_hover: Color32,
@@ -73,6 +74,7 @@ impl MiuixPalette {
         Self {
             is_dark: false,
             bg_canvas: Color32::from_rgb(0xF7, 0xF7, 0xF7),
+            bg_sidebar: Color32::from_rgb(0xF0, 0xF2, 0xF5),
             bg_surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             bg_elevated: Color32::from_rgb(0xF1, 0xF3, 0xF6),
             bg_hover: Color32::from_rgb(0xE7, 0xEB, 0xF0),
@@ -125,6 +127,7 @@ impl MiuixPalette {
         Self {
             is_dark: true,
             bg_canvas: Color32::from_rgb(0x0F, 0x10, 0x14),
+            bg_sidebar: Color32::from_rgb(0x14, 0x16, 0x1B),
             bg_surface: Color32::from_rgb(0x1B, 0x1D, 0x22),
             bg_elevated: Color32::from_rgb(0x26, 0x29, 0x30),
             bg_hover: Color32::from_rgb(0x30, 0x34, 0x3E),
@@ -559,9 +562,12 @@ mod tests {
         let pairs_text = [
             ("text_primary/surface", p.text_primary, p.bg_surface),
             ("text_primary/canvas", p.text_primary, p.bg_canvas),
+            ("text_primary/sidebar", p.text_primary, p.bg_sidebar),
             ("text_primary/inset", p.text_primary, p.bg_inset),
             ("text_secondary/surface", p.text_secondary, p.bg_surface),
+            ("text_secondary/sidebar", p.text_secondary, p.bg_sidebar),
             ("text_tertiary/surface", p.text_tertiary, p.bg_surface),
+            ("text_tertiary/sidebar", p.text_tertiary, p.bg_sidebar),
             ("on_primary/primary_fill", p.on_primary, p.primary_fill),
             ("on_primary/status_danger", p.on_primary, p.status_danger),
             ("primary_text/primary_soft", p.primary_text, p.primary_soft),

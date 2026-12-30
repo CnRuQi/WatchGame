@@ -9,8 +9,10 @@ pub mod network;
 pub mod process;
 
 pub use cpu::{
-    aggregate_core_metrics, compute_cpu_usage_deltas, parse_pe_topology, read_cpu_model_name,
-    CpuCollector, CpuTimeSample, CpuTopology, PhysicalCoreInfo,
+    aggregate_core_metrics, apply_turbo_calibration, calibrate_turbo_clock_mhz,
+    compute_cpu_usage_deltas, kelvin_to_celsius, parse_pe_topology, read_cpu_model_name,
+    select_cpu_power_w, select_max_valid_temp, tenths_kelvin_to_celsius, CpuCollector,
+    CpuTimeSample, CpuTopology, PhysicalCoreInfo,
 };
 pub use diagnostics::{SelfDiagnosticsCollector, DIAG_HISTORY_CAP};
 pub use disk::{DiskCollector, DiskIoSample};
@@ -142,6 +144,24 @@ mod tests {
     }
 
     #[test]
+    fn cpu_collector_50_rounds_no_handle_leak() {
+        let mut collector = CpuCollector::new();
+        let _warm = collector.sample();
+        let before = current_process_handle_count();
+        for _ in 0..50 {
+            let m = collector.sample();
+            assert!(!m.per_core_usage_pct.is_empty());
+        }
+        let after = current_process_handle_count();
+        let delta = after as i64 - before as i64;
+        println!("CpuCollector 50 rounds: before={before}, after={after}, delta={delta}");
+        assert!(
+            delta.abs() <= 2,
+            "handle leak detected across 50 CpuCollector rounds: before={before}, after={after}"
+        );
+    }
+
+    #[test]
     fn process_scanner_50_rounds_no_handle_leak() {
         let mut scanner = ProcessScanner::new();
         // Warm up caches/buffers before baseline.
@@ -220,16 +240,21 @@ mod tests {
 
         println!("CPU model: {}", snap.cpu.model_name);
         println!(
-            "CPU cores: P={} E={} logical={} total_usage={:.1}% p_usage={:?} e_usage={:?} avg_mhz={:.0}",
+            "CPU cores: P={} E={} logical={} total_usage={:.1}% p_usage={:?} e_usage={:?} avg_mhz={:.0} p_mhz={:?} e_mhz={:?}",
             snap.cpu.p_core_count,
             snap.cpu.e_core_count,
             snap.cpu.per_core_usage_pct.len(),
             snap.cpu.total_usage_pct,
             snap.cpu.p_core_usage_pct,
             snap.cpu.e_core_usage_pct,
-            snap.cpu.avg_clock_mhz
+            snap.cpu.avg_clock_mhz,
+            snap.cpu.p_core_clock_mhz,
+            snap.cpu.e_core_clock_mhz
         );
-        println!("CPU temp: {:?} ({})", snap.cpu.temp_c, snap.cpu.temp_source);
+        println!(
+            "CPU temp: {:?} ({}) power_w: {:?}",
+            snap.cpu.temp_c, snap.cpu.temp_source, snap.cpu.power_w
+        );
         for g in &snap.gpus {
             println!(
                 "GPU: {} vendor={:?} virtual={} usage={:.1}% temp={:?} clk={:?} mem_clk={:?} pwr={:?} fan_pct={:?} fan_rpm={:?} vram={:.0}/{:.0}MB backend={}",

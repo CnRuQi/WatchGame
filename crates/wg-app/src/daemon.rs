@@ -13,12 +13,13 @@ use crossbeam_channel::unbounded;
 use tracing::{debug, info, warn};
 use wg_core::config::AppConfig;
 use wg_core::handle::{
-    is_current_process_elevated, CancelSignal, HighResTimer, JobObjectGuard,
+    is_current_process_elevated, open_process_query_limited, CancelSignal, HighResTimer,
+    JobObjectGuard,
 };
 use wg_core::ipc::{IpcRequest, IpcResponse};
 use wg_core::model::{
-    ActiveSessionInfo, FpsMetrics, PowerMode, RenderApi, SessionEndReason, SessionSampleRow,
-    FRAME_TIME_HISTORY_CAP,
+    ActiveSessionInfo, EtwStatus, FpsMetrics, PowerMode, RenderApi, SessionEndReason,
+    SessionSampleRow, FRAME_TIME_HISTORY_CAP,
 };
 use wg_fps::{
     current_qpc_ns, scan_for_game, EtwFpsEngine, FpsTracker, SessionEvent, SessionManager,
@@ -26,15 +27,16 @@ use wg_fps::{
 use wg_overlay::{OverlayController, OverlayEvent, OverlayOptions};
 use wg_sensors::{ProcessScanner, SensorEngine, SensorEngineConfig};
 use wg_storage::StorageHandle;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    IsIconic, PostMessageW, RegisterClassW, SetForegroundWindow, ShowWindow, TranslateMessage,
-    UnregisterClassW, HWND_MESSAGE, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE,
-    WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    RegisterClassW, SetForegroundWindow, ShowWindow, TranslateMessage, UnregisterClassW,
+    HWND_MESSAGE, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WNDCLASSW,
 };
 
 use crate::autostart;
@@ -53,6 +55,58 @@ const UI_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const MOUSE_WINDOW_NS: u64 = 1_000_000_000;
 const MOUSE_STALE_TIMEOUT: Duration = Duration::from_millis(1500);
 const MOUSE_MAX_EVENTS: usize = 16_384;
+const FOREGROUND_PREVIEW_MIN_FPS: f32 = 5.0;
+const FOREGROUND_PREVIEW_MIN_SAMPLES: u64 = 5;
+
+fn query_foreground_pid() -> Option<u32> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+fn query_process_exe_basename(pid: u32) -> Option<String> {
+    let handle = open_process_query_limited(pid).ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle.as_win32(),
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    if ok.is_err() || len == 0 {
+        return None;
+    }
+    let slice_len = (len as usize).min(buf.len());
+    let path = String::from_utf16_lossy(&buf[..slice_len]);
+    let base = path
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    (!base.is_empty()).then_some(base)
+}
+
+fn is_foreground_preview_eligible(
+    fg_pid: u32,
+    self_pid: u32,
+    exe_name: &str,
+    blacklist_exes: &[String],
+) -> bool {
+    if fg_pid == 0 || fg_pid == self_pid || exe_name.trim().is_empty() {
+        return false;
+    }
+    !blacklist_exes
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(exe_name))
+}
 
 /// Accurate sliding-window mouse polling-rate tracker driven directly by `OverlayEvent::MouseActivity::timestamp_ns`.
 ///
@@ -1239,7 +1293,8 @@ fn daemon_background_loop(
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|e| e.status())
-            .unwrap_or(wg_core::model::EtwStatus::Stopped);
+            .unwrap_or(EtwStatus::Stopped);
+        let is_etw_active = matches!(etw_status, EtwStatus::Active);
         ctx.sensors.update_etw_status(etw_status);
 
         // 4. PowerMode switching.
@@ -1348,11 +1403,43 @@ fn daemon_background_loop(
             }
         } else {
             ctx.sensors.update_active_session(None);
-            let cur_mouse = ctx.sensors.latest().fps.mouse_polling_hz;
-            if cur_mouse != mouse_hz {
-                let mut idle_fps = ctx.sensors.latest().fps.clone();
-                idle_fps.mouse_polling_hz = mouse_hz;
-                ctx.sensors.update_fps(idle_fps);
+            let mut next_fps = FpsMetrics {
+                mouse_polling_hz: mouse_hz,
+                ..Default::default()
+            };
+            if is_etw_active {
+                if let Some(fg_pid) = query_foreground_pid() {
+                    let self_pid = std::process::id();
+                    if fg_pid != self_pid {
+                        if let Some(exe_name) = query_process_exe_basename(fg_pid) {
+                            if is_foreground_preview_eligible(
+                                fg_pid,
+                                self_pid,
+                                &exe_name,
+                                &cfg.game_detection.blacklist_exes,
+                            ) {
+                                let mut tracker =
+                                    ctx.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut m = tracker.snapshot(Some(fg_pid), current_qpc_ns());
+                                if m.fps >= FOREGROUND_PREVIEW_MIN_FPS
+                                    && m.sample_count >= FOREGROUND_PREVIEW_MIN_SAMPLES
+                                {
+                                    m.mouse_polling_hz = mouse_hz;
+                                    next_fps = m;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let prev_fps = ctx.sensors.latest().fps.clone();
+            let is_idle_fps = next_fps.target_pid.is_none() && next_fps.fps == 0.0;
+            let was_idle_fps = prev_fps.target_pid.is_none() && prev_fps.fps == 0.0;
+            if !(is_idle_fps
+                && was_idle_fps
+                && prev_fps.mouse_polling_hz == next_fps.mouse_polling_hz)
+            {
+                ctx.sensors.update_fps(next_fps);
             }
             // 6. Periodically scan exact whitelist for game launch when idle.
             if now_instant.duration_since(last_scan) >= GAME_SCAN_INTERVAL {
@@ -1421,5 +1508,15 @@ mod tests {
             window.record(500_000_000 + i * 1_000_000, wall);
         }
         assert_eq!(window.current_hz(wall), Some(1000));
+    }
+
+    #[test]
+    fn foreground_preview_eligibility_filters_self_and_blacklist() {
+        let blacklist = vec!["WatchGame.exe".to_string(), "chrome.exe".to_string()];
+        assert!(!is_foreground_preview_eligible(0, 100, "game.exe", &blacklist));
+        assert!(!is_foreground_preview_eligible(100, 100, "game.exe", &blacklist));
+        assert!(!is_foreground_preview_eligible(200, 100, "CHROME.EXE", &blacklist));
+        assert!(!is_foreground_preview_eligible(200, 100, "", &blacklist));
+        assert!(is_foreground_preview_eligible(200, 100, "UnlistedApp3D.exe", &blacklist));
     }
 }

@@ -223,11 +223,14 @@ impl Default for GameDetectionConfig {
                 "YuanShen.exe",
                 "GenshinImpact.exe",
                 "ZenlessZoneZero.exe",
+                "BH3.exe",
+                "Client-Win64-Shipping.exe",
                 "b1-Win64-Shipping.exe",
                 "cs2.exe",
                 "dota2.exe",
                 "League of Legends.exe",
                 "VALORANT-Win64-Shipping.exe",
+                "VALORANT.exe",
                 "eldenring.exe",
                 "Cyberpunk2077.exe",
                 "NarakaBladepoint.exe",
@@ -235,6 +238,51 @@ impl Default for GameDetectionConfig {
                 "r5apex.exe",
                 "DeltaForceClient-Win64-Shipping.exe",
                 "MonsterHunterWilds.exe",
+                "MonsterHunterWorld.exe",
+                "MonsterHunterRise.exe",
+                "GTA5.exe",
+                "GTA5_Enhanced.exe",
+                "PlayGTAV.exe",
+                "RDR2.exe",
+                "witcher3.exe",
+                "Overwatch.exe",
+                "Wow.exe",
+                "ffxiv_dx11.exe",
+                "destiny2.exe",
+                "Warframe.x64.exe",
+                "RainbowSix.exe",
+                "RainbowSix_Vulkan.exe",
+                "EscapeFromTarkov.exe",
+                "Palworld-Win64-Shipping.exe",
+                "helldivers2.exe",
+                "ForzaHorizon5.exe",
+                "bg3.exe",
+                "bg3_dx11.exe",
+                "sekiro.exe",
+                "DarkSoulsIII.exe",
+                "ArmoredCore6.exe",
+                "Wuthering Waves.exe",
+                "InfinityNikki.exe",
+                "X6Game-Win64-Shipping.exe",
+                "cod.exe",
+                "bf2042.exe",
+                "Discovery.exe",
+                "deadlock.exe",
+                "project8.exe",
+                "PathOfExileSteam.exe",
+                "PathOfExile_x64.exe",
+                "Diablo IV.exe",
+                "Hades.exe",
+                "Hades2.exe",
+                "Terraria.exe",
+                "Stardew Valley.exe",
+                "javaw.exe",
+                "Minecraft.Windows.exe",
+                "RocketLeague.exe",
+                "FortniteClient-Win64-Shipping.exe",
+                "RustClient.exe",
+                "HollowKnight.exe",
+                "Balatro.exe",
             ]
             .into_iter()
             .map(String::from)
@@ -624,5 +672,37 @@ impl AppConfig {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn default_whitelist_has_50_plus_unique_entries_without_blacklist_conflict() {
+        let cfg = GameDetectionConfig::default();
+        assert!(
+            cfg.whitelist_exes.len() >= 50,
+            "expected >= 50 default games, got {}",
+            cfg.whitelist_exes.len()
+        );
+        let mut seen = HashSet::new();
+        for exe in &cfg.whitelist_exes {
+            assert!(!exe.trim().is_empty(), "whitelist entry must not be empty");
+            let key = exe.to_ascii_lowercase();
+            assert!(
+                seen.insert(key),
+                "duplicate whitelist entry (case-insensitive): {exe}"
+            );
+            assert!(
+                !cfg.blacklist_exes
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(exe)),
+                "whitelist entry conflicts with blacklist: {exe}"
+            );
+        }
     }
 }

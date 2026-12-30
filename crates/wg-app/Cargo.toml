@@ -1,0 +1,44 @@
+[package]
+name = "wg-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "WatchGame"
+path = "src/main.rs"
+
+[dependencies]
+arc-swap.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tray-icon.workspace = true
+ureq.workspace = true
+wg-core.workspace = true
+wg-fps.workspace = true
+wg-overlay.workspace = true
+wg-sensors.workspace = true
+wg-storage.workspace = true
+zip.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

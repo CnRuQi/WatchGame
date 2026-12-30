@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wg-core",
+    "crates/wg-sensors",
+    "crates/wg-fps",
+    "crates/wg-storage",
+    "crates/wg-overlay",
+    "crates/wg-app",
+]
+
+[workspace.package]
+version = "1.0.0-beta"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+wg-core = { path = "crates/wg-core" }
+wg-sensors = { path = "crates/wg-sensors" }
+wg-fps = { path = "crates/wg-fps" }
+wg-storage = { path = "crates/wg-storage" }
+wg-overlay = { path = "crates/wg-overlay" }
+
+windows = "0.58"
+windows-core = "0.58"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+arc-swap = "1"
+crossbeam-channel = "0.5"
+libloading = "0.8"
+thiserror = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
+tray-icon = "0.20"
+ureq = { version = "2", features = ["socks-proxy"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+strip = true
+opt-level = 3

@@ -1,0 +1,29 @@
+1 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", "CnRuQi"
+            VALUE "FileDescription", "WatchGame 轻量游戏硬件与帧率监控控制台"
+            VALUE "FileVersion", "1.0.0-beta"
+            VALUE "InternalName", "WatchGame"
+            VALUE "OriginalFilename", "WatchGame.exe"
+            VALUE "ProductName", "WatchGame"
+            VALUE "ProductVersion", "1.0.0-beta"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

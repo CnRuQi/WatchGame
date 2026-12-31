@@ -59,7 +59,11 @@ Name: "autostart"; Description: "开机自动启动 WatchGame（后台托盘待�
 
 [Files]
 Source: "{#SourceDir}\WatchGame.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "WatchGame.exe,portable.flag,data\*,config\*,logs\*"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#SourceDir}\modules\*"; DestDir: "{app}\modules"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "WatchGame.exe,modules\*,portable.flag,data\*,config\*,logs\*"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\modules"
 
 [Icons]
 Name: "{autoprograms}\WatchGame"; Filename: "{app}\WatchGame.exe"

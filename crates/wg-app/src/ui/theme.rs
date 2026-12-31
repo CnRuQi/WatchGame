@@ -27,6 +27,17 @@ pub const RADIUS_INNER: u8 = 12;
 pub const RADIUS_CONTROL: u8 = 10;
 pub const RADIUS_SMALL: u8 = 8;
 
+// 统一等高卡片尺寸令牌
+pub const OVERVIEW_TOP_CARD_H: f32 = 178.0;
+pub const OVERVIEW_BOTTOM_CARD_H: f32 = 236.0;
+pub const FPS_HERO_H: f32 = 138.0;
+pub const STUDIO_PREVIEW_H: f32 = 176.0;
+pub const STUDIO_CARD_MIN_H: f32 = 430.0;
+pub const HISTORY_CARD_MIN_H: f32 = 520.0;
+pub const GAMES_CARD_MIN_H: f32 = 520.0;
+pub const SETTINGS_CARD_MIN_H: f32 = 340.0;
+pub const SELF_CHECK_KPI_H: f32 = 80.0;
+
 #[derive(Debug, Clone, Copy)]
 pub struct MiuixPalette {
     pub is_dark: bool,
@@ -535,6 +546,22 @@ pub fn format_speed_kb(kb_s: f32) -> String {
     }
 }
 
+/// 统一数据来源徽章配色（PawnIO MSR / NVML / ETW / PDH / ACPI / WIN / 回退）。
+pub fn source_badge_colors(p: &MiuixPalette, source: &str) -> (Color32, Color32) {
+    let lower = source.trim().to_ascii_lowercase();
+    if lower.contains("pawnio") || lower.contains("msr") || lower.contains("nvml") {
+        (p.status_ok_text, p.status_ok_soft)
+    } else if lower.contains("etw") {
+        (p.primary_text, p.primary_soft)
+    } else if lower.contains("acpi") || lower.contains("fallback") || lower.contains("回退") {
+        (p.status_warn_text, p.status_warn_soft)
+    } else if lower.contains("unavailable") || lower.contains("异常") || lower.contains("缺失") {
+        (p.status_danger_text, p.status_danger_soft)
+    } else {
+        (p.text_secondary, p.bg_elevated)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,5 +640,13 @@ mod tests {
         assert_eq!(cycle_theme_mode(ThemeMode::Auto), ThemeMode::Light);
         assert_eq!(cycle_theme_mode(ThemeMode::Light), ThemeMode::Dark);
         assert_eq!(cycle_theme_mode(ThemeMode::Dark), ThemeMode::Auto);
+        for pal in [&light, &dark] {
+            assert_eq!(source_badge_colors(pal, "PawnIO MSR"), (pal.status_ok_text, pal.status_ok_soft));
+            assert_eq!(source_badge_colors(pal, "NVML"), (pal.status_ok_text, pal.status_ok_soft));
+            assert_eq!(source_badge_colors(pal, "ETW"), (pal.primary_text, pal.primary_soft));
+            assert_eq!(source_badge_colors(pal, "ACPI Thermal Zone"), (pal.status_warn_text, pal.status_warn_soft));
+            assert_eq!(source_badge_colors(pal, "PDH Utility"), (pal.text_secondary, pal.bg_elevated));
+            assert_eq!(source_badge_colors(pal, "unavailable"), (pal.status_danger_text, pal.status_danger_soft));
+        }
     }
 }

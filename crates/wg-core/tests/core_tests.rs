@@ -14,12 +14,16 @@ use wg_core::logging::{
 use wg_core::{
     current_process_handle_count, decode_line, encode_line, init_logging,
     is_current_process_elevated, is_low_integrity_process, is_portable_mode_from,
-    open_process_query_limited, open_process_wait_handle, read_message, write_message,
-    ActiveSessionInfo, AnchorPosition, AppConfig, CancelSignal, ExportFormat, GameDetectionConfig,
-    HighResTimer, IpcRequest, IpcResponse, JobObjectGuard, MetricsSnapshot, OverlayPreset,
-    OwnedWinHandle, ProcessClassification, ProxyMode, RenderApi, SessionDetail, SessionEndReason,
-    SessionSummary, SingleInstanceGuard, StorageStats, ThemeMode, UpdateConfig, UpdateInfo,
-    UpdateStateSnapshot, UpdateStatus, APP_VERSION, GITHUB_REPO,
+    is_shell_or_desktop_class, open_process_query_limited, open_process_wait_handle,
+    presenting_process_from_children, read_message, write_message, ActiveSessionInfo,
+    AnchorPosition, AppConfig, CancelSignal, CpuMetrics, ExportFormat, FpsMetrics,
+    GameDetectionConfig, GpuMetrics, HighResTimer, HudItemConfig, IpcRequest, IpcResponse,
+    JobObjectGuard, MetricsSnapshot, OverlayPreset, OwnedWinHandle, PawnIoStatus, PresentMode,
+    ProcessClassification, ProxyMode, RenderApi, SelfDiagnostics, SensorConfig, SessionDetail,
+    SessionEndReason, SessionSummary, SingleInstanceGuard, StorageStats, TextEdgeStyle,
+    ThemeMode, ThresholdColors, UpdateConfig, UpdateInfo, UpdateStateSnapshot, UpdateStatus,
+    APP_VERSION, GITHUB_REPO, UWP_CORE_CLASS, UWP_FRAME_CLASS,
+    CacheCleanupResult, CacheSummary, ReportConfig, WeatherInfo,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -194,7 +198,7 @@ fn app_config_toml_round_trip_and_sanitize() {
     cfg.general.slow_sensor_interval_secs = 20;
     cfg.general.idle_sleep_enabled = false;
     cfg.overlay.anchor = AnchorPosition::BottomRight;
-    cfg.overlay.preset = OverlayPreset::MultiCoreDetailed;
+    cfg.overlay.preset = OverlayPreset::FullMonitor;
     cfg.overlay.scale = 1.25;
     cfg.overlay.bg_opacity = 0.65;
     cfg.overlay.exclude_from_capture = true;
@@ -211,15 +215,20 @@ fn app_config_toml_round_trip_and_sanitize() {
     let partial_path = temp_dir.join("partial.toml");
     fs::write(
         &partial_path,
-        "[general]\nsample_interval_ms = 10\n[overlay]\nscale = 99.0\nbg_opacity = -2.0\n",
+        "[general]\nsample_interval_ms = 10\n[overlay]\nscale = 99.0\nbg_opacity = -2.0\noffset_x = -40.0\noffset_y = 999.0\ncorner_radius_px = 40.0\n[game_detection]\nheuristic_enter_debounce_ms = 200\n",
     )
     .expect("write partial toml");
     let partial = AppConfig::load_from(&partial_path).expect("load partial config");
     assert_eq!(partial.general.sample_interval_ms, 250);
-    assert!((partial.overlay.scale - 3.0).abs() < f32::EPSILON);
+    assert!((partial.overlay.scale - 2.0).abs() < f32::EPSILON);
     assert!((partial.overlay.bg_opacity - 0.0).abs() < f32::EPSILON);
+    assert!((partial.overlay.offset_x - 0.0).abs() < f32::EPSILON);
+    assert!((partial.overlay.offset_y - 600.0).abs() < f32::EPSILON);
+    assert!((partial.overlay.corner_radius_px - 14.0).abs() < f32::EPSILON);
+    assert_eq!(partial.game_detection.heuristic_enter_debounce_ms, 1_000);
     assert!(partial.overlay.enabled);
     assert!(!partial.game_detection.allow_heuristic_dxgi_fullscreen);
+    assert!(partial.game_detection.auto_detect_foreground_3d);
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -313,6 +322,7 @@ fn enum_string_conversions() {
         SessionEndReason::UserStopped,
         SessionEndReason::AppShutdown,
         SessionEndReason::RecoveredAfterCrash,
+        SessionEndReason::IdleTimeout,
     ] {
         let s = reason.as_str();
         assert_eq!(SessionEndReason::from_str(s).unwrap(), reason);
@@ -341,6 +351,7 @@ fn ipc_ndjson_round_trip_all_variants() {
         IpcRequest::SetOverlayLocked(true),
         IpcRequest::ResetFpsLows,
         IpcRequest::SetProcessScanActive(true),
+        IpcRequest::SetStatsPolling(false),
         IpcRequest::GetTopProcesses,
         IpcRequest::ListSessions { limit: 50 },
         IpcRequest::GetSessionDetail { session_id: 7 },
@@ -615,4 +626,508 @@ fn portable_mode_detection_requires_flag_and_writable_data_dir() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preview_mode_is_never_persisted_and_legacy_true_becomes_false() {
+    let mut cfg = AppConfig::default();
+    cfg.overlay.preview_mode = true;
+
+    let json = serde_json::to_string(&cfg).expect("serialize config json");
+    assert!(
+        !json.contains("preview_mode"),
+        "JSON must omit preview_mode: {json}"
+    );
+    let toml_text = toml::to_string_pretty(&cfg).expect("serialize config toml");
+    assert!(
+        !toml_text.contains("preview_mode"),
+        "TOML must omit preview_mode: {toml_text}"
+    );
+
+    let legacy_json = r#"{"overlay":{"preview_mode":true,"enabled":true}}"#;
+    let from_json: AppConfig = serde_json::from_str(legacy_json).expect("decode legacy json");
+    assert!(!from_json.overlay.preview_mode);
+    assert!(from_json.overlay.enabled);
+
+    let legacy_toml = "[overlay]\npreview_mode = true\nenabled = true\n";
+    let from_toml: AppConfig = toml::from_str(legacy_toml).expect("decode legacy toml");
+    assert!(!from_toml.overlay.preview_mode);
+    assert!(from_toml.overlay.enabled);
+}
+
+#[test]
+fn overlay_preset_aliases_and_v2_defaults_and_clamping() {
+    let detailed: OverlayPreset = serde_json::from_str(r#""VerticalCard""#).expect("alias");
+    assert_eq!(detailed, OverlayPreset::DetailedCard);
+    let full: OverlayPreset = serde_json::from_str(r#""MultiCoreDetailed""#).expect("alias");
+    assert_eq!(full, OverlayPreset::FullMonitor);
+    assert_eq!(
+        serde_json::to_string(&OverlayPreset::DetailedCard).unwrap(),
+        r#""DetailedCard""#
+    );
+    assert_eq!(
+        serde_json::to_string(&OverlayPreset::FullMonitor).unwrap(),
+        r#""FullMonitor""#
+    );
+
+    let toml_aliases = "[overlay]\npreset = \"VerticalCard\"\n";
+    let cfg_v: AppConfig = toml::from_str(toml_aliases).expect("toml VerticalCard alias");
+    assert_eq!(cfg_v.overlay.preset, OverlayPreset::DetailedCard);
+    let cfg_m: AppConfig =
+        toml::from_str("[overlay]\npreset = \"MultiCoreDetailed\"\n").expect("toml alias");
+    assert_eq!(cfg_m.overlay.preset, OverlayPreset::FullMonitor);
+
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.overlay.text_edge, TextEdgeStyle::Auto);
+    assert_eq!(cfg.overlay.monitor_name, None);
+    assert!((cfg.overlay.corner_radius_px - 8.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.scale - 1.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.bg_opacity - 0.72).abs() < f32::EPSILON);
+    assert!((cfg.overlay.offset_x - 16.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.offset_y - 16.0).abs() < f32::EPSILON);
+    assert_eq!(cfg.sensors, SensorConfig::default());
+    assert!(cfg.sensors.gpu_hotspot_nvapi);
+    assert!(cfg.sensors.prefer_instant_gpu_power);
+
+    let colors = ThresholdColors::default();
+    assert_eq!(colors.bg_color, [11, 15, 23, 255]);
+    assert_eq!(colors.color_muted, [176, 189, 208, 255]);
+
+    let items = HudItemConfig::default();
+    let enabled_flags = [
+        items.fps,
+        items.fps_1_low,
+        items.fps_01_low,
+        items.frame_time,
+        items.frame_time_graph,
+        items.cpu_usage,
+        items.cpu_pe_cores,
+        items.cpu_clock,
+        items.cpu_temp,
+        items.cpu_power,
+        items.gpu_usage,
+        items.gpu_temp,
+        items.gpu_clock,
+        items.gpu_power,
+        items.gpu_fan,
+        items.vram,
+        items.ram,
+        items.network,
+        items.disk_temp,
+        items.session_time,
+        items.mouse_hz,
+    ];
+    assert_eq!(enabled_flags.iter().filter(|&&v| v).count(), 10);
+    assert!(
+        items.fps
+            && items.fps_1_low
+            && items.frame_time
+            && items.frame_time_graph
+            && items.cpu_usage
+            && items.cpu_temp
+            && items.gpu_usage
+            && items.gpu_temp
+            && items.gpu_power
+            && items.ram
+    );
+
+    // Lower/upper bounds and non-finite guards.
+    cfg.overlay.scale = 0.2;
+    cfg.overlay.offset_x = -25.0;
+    cfg.overlay.offset_y = -1.0;
+    cfg.overlay.corner_radius_px = -5.0;
+    cfg.overlay.monitor_name = Some("  ".to_string());
+    cfg.game_detection.heuristic_enter_debounce_ms = 500;
+    cfg.sanitize();
+    assert!((cfg.overlay.scale - 0.75).abs() < f32::EPSILON);
+    assert!((cfg.overlay.offset_x - 0.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.offset_y - 0.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.corner_radius_px - 0.0).abs() < f32::EPSILON);
+    assert_eq!(cfg.overlay.monitor_name, None);
+    assert_eq!(cfg.game_detection.heuristic_enter_debounce_ms, 1_000);
+
+    cfg.overlay.scale = 5.0;
+    cfg.overlay.offset_x = 800.0;
+    cfg.overlay.offset_y = 601.0;
+    cfg.overlay.corner_radius_px = 99.0;
+    cfg.overlay.monitor_name = Some(r"  \\.\DISPLAY1  ".to_string());
+    cfg.game_detection.heuristic_enter_debounce_ms = 30_000;
+    cfg.sanitize();
+    assert!((cfg.overlay.scale - 2.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.offset_x - 600.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.offset_y - 600.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.corner_radius_px - 14.0).abs() < f32::EPSILON);
+    assert_eq!(cfg.overlay.monitor_name.as_deref(), Some(r"\\.\DISPLAY1"));
+    assert_eq!(cfg.game_detection.heuristic_enter_debounce_ms, 15_000);
+
+    cfg.overlay.scale = f32::NAN;
+    cfg.overlay.bg_opacity = f32::INFINITY;
+    cfg.overlay.offset_x = f32::NEG_INFINITY;
+    cfg.overlay.offset_y = f32::NAN;
+    cfg.overlay.corner_radius_px = f32::NAN;
+    cfg.sanitize();
+    assert!((cfg.overlay.scale - 1.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.bg_opacity - 0.72).abs() < f32::EPSILON);
+    assert!((cfg.overlay.offset_x - 16.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.offset_y - 16.0).abs() < f32::EPSILON);
+    assert!((cfg.overlay.corner_radius_px - 8.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn present_mode_pawnio_status_and_legacy_metrics_serde() {
+    let cases = [
+        (PresentMode::Unknown, false, ""),
+        (PresentMode::HardwareLegacyFlip, true, "Flip"),
+        (PresentMode::HardwareLegacyCopyToFrontBuffer, true, "Copy"),
+        (PresentMode::HardwareIndependentFlip, true, "Indep"),
+        (PresentMode::HardwareComposedIndependentFlip, true, "MPO"),
+        (PresentMode::ComposedFlip, false, "C-Flip"),
+        (PresentMode::ComposedCopyGpuGdi, false, "GDI"),
+        (PresentMode::ComposedCopyCpuGdi, false, "GDI"),
+    ];
+    for (mode, expected_hw, expected_label) in cases {
+        assert_eq!(mode.is_hardware(), expected_hw, "{mode:?}");
+        assert_eq!(mode.short_label(), expected_label, "{mode:?}");
+        let encoded = serde_json::to_string(&mode).expect("encode present mode");
+        let decoded: PresentMode = serde_json::from_str(&encoded).expect("decode present mode");
+        assert_eq!(decoded, mode);
+    }
+
+    assert_eq!(PawnIoStatus::default(), PawnIoStatus::Unknown);
+    for status in [
+        PawnIoStatus::Unknown,
+        PawnIoStatus::Installed {
+            version: "2.2.0".to_string(),
+        },
+        PawnIoStatus::TooOld {
+            version: Some("2.0.0".to_string()),
+        },
+        PawnIoStatus::TooOld { version: None },
+        PawnIoStatus::NotInstalled,
+        PawnIoStatus::NeedsAdmin,
+        PawnIoStatus::ModuleMissing {
+            file: "IntelMSR.bin".to_string(),
+        },
+        PawnIoStatus::Unsupported("no msr".to_string()),
+    ] {
+        let s = serde_json::to_string(&status).expect("encode pawnio status");
+        let back: PawnIoStatus = serde_json::from_str(&s).expect("decode pawnio status");
+        assert_eq!(back, status);
+    }
+
+    // Legacy JSON lacking newly added fields deserializes cleanly via #[serde(default)].
+    let cpu: CpuMetrics = serde_json::from_str(
+        r#"{"model_name":"i7","total_usage_pct":20.0,"p_core_usage_pct":null,"e_core_usage_pct":null,"p_core_count":6,"e_core_count":8,"per_core_usage_pct":[],"per_core_is_p_core":[],"avg_clock_mhz":3500.0,"p_core_clock_mhz":null,"e_core_clock_mhz":null,"per_core_clock_mhz":[],"temp_c":null,"power_w":null,"temp_source":"PDH"}"#,
+    )
+    .expect("legacy cpu metrics");
+    assert_eq!(cpu.p_core_temp_c, None);
+    assert_eq!(cpu.e_core_temp_c, None);
+    assert_eq!(cpu.power_pp0_w, None);
+    assert_eq!(cpu.time_usage_pct, None);
+    assert!(cpu.usage_source.is_empty());
+    assert!(cpu.power_source.is_empty());
+    assert_eq!(cpu.pawnio_status, PawnIoStatus::Unknown);
+
+    let gpu: GpuMetrics = serde_json::from_str(
+        r#"{"name":"RTX","vendor":"Nvidia","is_virtual":false,"luid":null,"usage_pct":50.0,"temp_c":60.0,"hotspot_temp_c":null,"clock_mhz":null,"mem_clock_mhz":null,"power_w":40.0,"fan_pct":null,"fan_rpm":null,"vram_used_mb":100.0,"vram_total_mb":6144.0,"vram_usage_pct":1.6,"backend":"NVML"}"#,
+    )
+    .expect("legacy gpu metrics");
+    assert_eq!(gpu.power_instant_w, None);
+    assert_eq!(gpu.power_avg_w, None);
+    assert_eq!(gpu.power_limit_w, None);
+
+    let fps: FpsMetrics = serde_json::from_str(
+        r#"{"target_pid":null,"fps":0.0,"frame_time_ms":0.0,"fps_1_low":0.0,"fps_01_low":0.0,"frame_time_history_ms":[],"sample_count":0,"is_degraded":false,"render_api":"Unknown","mouse_polling_hz":null}"#,
+    )
+    .expect("legacy fps metrics");
+    assert_eq!(fps.present_mode, PresentMode::Unknown);
+    assert_eq!(fps.primary_swapchain, 0);
+
+    let diag: SelfDiagnostics = serde_json::from_str(
+        r#"{"handle_count":100,"handle_baseline":98,"handle_delta":2,"private_mb":30.0,"working_set_mb":40.0,"cpu_pct":0.5,"uptime_secs":10,"is_elevated":false,"history":[]}"#,
+    )
+    .expect("legacy diagnostics");
+    assert_eq!(diag.etw_events_lost, 0);
+    assert_eq!(diag.etw_buffers_lost, 0);
+    assert_eq!(diag.etw_decode_fallback_count, 0);
+}
+
+#[test]
+fn expanded_blacklist_and_game_library_detection_defaults() {
+    let cfg = GameDetectionConfig::default();
+    assert!(cfg.auto_detect_foreground_3d);
+    assert_eq!(cfg.heuristic_enter_debounce_ms, 3_000);
+    assert!(cfg.game_library_folders.len() >= 9);
+
+    for blocked in [
+        // Monitoring / overlay
+        "PresentMon.exe",
+        "CapFrameX.exe",
+        "RTSS.exe",
+        "MSIAfterburner.exe",
+        "HWiNFO64.exe",
+        "obs64.exe",
+        // Shell / system
+        "ApplicationFrameHost.exe",
+        "SearchHost.exe",
+        "Taskmgr.exe",
+        "WindowsTerminal.exe",
+        // Browser / WebView2
+        "msedgewebview2.exe",
+        "firefox.exe",
+        "brave.exe",
+        // IDE / chat / media
+        "devenv.exe",
+        "Discord.exe",
+        "WeChat.exe",
+        "vlc.exe",
+        // Launchers / helpers
+        "steam.exe",
+        "steamwebhelper.exe",
+        "EpicGamesLauncher.exe",
+        "Battle.net.exe",
+        "HYP.exe",
+        // Remote streaming
+        "parsecd.exe",
+        "AnyDesk.exe",
+        "GameViewer.exe",
+    ] {
+        assert_eq!(
+            cfg.classify_process(blocked, None),
+            ProcessClassification::Blacklisted,
+            "{blocked} must be blacklisted"
+        );
+    }
+
+    assert!(cfg.is_game_library_path(r"D:\SteamLibrary\steamapps\common\Hades\Hades.exe"));
+    assert!(cfg.is_game_library_path("e:/epic games/mygame/game.exe"));
+    assert!(cfg.is_game_library_path(r"C:\XboxGames\Halo\Content\halo.exe"));
+    assert!(!cfg.is_game_library_path(r"C:\Program Files\Epic Games\Launcher\Engine\Binaries\EpicGamesLauncher.exe"));
+    assert!(!cfg.is_game_library_path(r"C:\Program Files\WindowsApps\App\app.exe"));
+    assert!(!cfg.is_game_library_path(r"C:\Tools\editor.exe"));
+}
+
+#[test]
+fn window_rules_shell_classes_and_uwp_child_unwrap() {
+    for cls in [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "MultitaskingViewFrame",
+        "ForegroundStaging",
+        "NotifyIconOverflowWindow",
+        "progman",
+    ] {
+        assert!(is_shell_or_desktop_class(cls), "{cls} should be shell");
+    }
+    assert!(!is_shell_or_desktop_class(UWP_CORE_CLASS));
+    assert!(!is_shell_or_desktop_class(UWP_FRAME_CLASS));
+    assert!(!is_shell_or_desktop_class("UnityWndClass"));
+    assert!(!is_shell_or_desktop_class(""));
+
+    // UWP frame unwraps to distinct non-zero CoreWindow child.
+    assert_eq!(
+        presenting_process_from_children(
+            100,
+            UWP_FRAME_CLASS,
+            &[(100, UWP_CORE_CLASS), (0, UWP_CORE_CLASS), (200, "Other"), (300, UWP_CORE_CLASS)]
+        ),
+        300
+    );
+    // UWP frame with no qualifying CoreWindow keeps host PID.
+    assert_eq!(
+        presenting_process_from_children(100, UWP_FRAME_CLASS, &[(100, UWP_CORE_CLASS)]),
+        100
+    );
+    // Non-UWP frame returns frame owner even when CoreWindow child exists.
+    assert_eq!(
+        presenting_process_from_children(100, "UnityWndClass", &[(200, UWP_CORE_CLASS)]),
+        100
+    );
+}
+
+#[test]
+fn settings_v330_defaults_legacy_compat_and_clamping() {
+    let defaults = AppConfig::default();
+    assert!(!defaults.overlay.bg_blur);
+    assert!(defaults.overlay.font_family.is_empty());
+    assert!((defaults.overlay.font_size_delta - 0.0).abs() < f32::EPSILON);
+    assert_eq!(defaults.overlay.hotkey_cycle_preset, "Ctrl+Shift+P");
+    assert!(!defaults.overlay.items.weather);
+
+    assert!(!defaults.sensors.debug_mode);
+    assert!(defaults.sensors.enable_pawnio_msr);
+    assert!(!defaults.sensors.disable_drive_scan);
+    assert!(defaults.sensors.safe_storage_mode);
+    assert!(!defaults.sensors.disable_gpu_ext_sensors);
+    assert!(defaults.sensors.gpu_hotspot_nvapi);
+    assert!(defaults.sensors.prefer_instant_gpu_power);
+    assert!(!defaults.sensors.disable_acpi_thermal);
+    assert!(!defaults.sensors.audio_compat_timer_mode);
+    assert!(defaults.sensors.effective_gpu_ext_sensors_enabled());
+
+    assert_eq!(defaults.reports, ReportConfig::default());
+    assert!(defaults.reports.disable_auto_popup);
+    assert!(!defaults.reports.popup_report_after_game);
+    assert_eq!(defaults.reports.max_retained_sessions, 0);
+    assert!(!defaults.reports.show_weather_location);
+    assert!(defaults.reports.weather_city.is_empty());
+    assert_eq!(defaults.reports.weather_refresh_mins, 30);
+    assert_eq!(defaults.general.autostart_delay_secs, 0);
+
+    // Legacy JSON omitting all new fields deserializes to exact defaults and preserves legacy false.
+    let legacy_json = r#"{"general":{"autostart":true},"overlay":{"scale":1.1},"sensors":{"gpu_hotspot_nvapi":false}}"#;
+    let mut legacy: AppConfig = serde_json::from_str(legacy_json).expect("decode legacy config");
+    legacy.sanitize();
+    assert!(legacy.general.autostart);
+    assert_eq!(legacy.general.autostart_delay_secs, 0);
+    assert!(!legacy.overlay.bg_blur);
+    assert!(legacy.overlay.font_family.is_empty());
+    assert!((legacy.overlay.font_size_delta - 0.0).abs() < f32::EPSILON);
+    assert_eq!(legacy.overlay.hotkey_cycle_preset, "Ctrl+Shift+P");
+    assert!(!legacy.overlay.items.weather);
+    assert!(!legacy.sensors.gpu_hotspot_nvapi);
+    assert!(!legacy.sensors.disable_gpu_ext_sensors);
+    assert!(!legacy.sensors.effective_gpu_ext_sensors_enabled());
+    assert!(legacy.sensors.enable_pawnio_msr);
+    assert!(legacy.sensors.safe_storage_mode);
+    assert!(legacy.reports.disable_auto_popup);
+    assert_eq!(legacy.reports.weather_refresh_mins, 30);
+
+    // Clamping bounds and non-finite guards.
+    let mut clamped = AppConfig::default();
+    clamped.overlay.font_family = "  JetBrains Mono  ".to_string();
+    clamped.overlay.font_size_delta = -10.0;
+    clamped.reports.weather_city = "  Chengdu  ".to_string();
+    clamped.reports.weather_refresh_mins = 1;
+    clamped.general.autostart_delay_secs = 999;
+    clamped.sanitize();
+    assert_eq!(clamped.overlay.font_family, "JetBrains Mono");
+    assert!((clamped.overlay.font_size_delta - (-3.0)).abs() < f32::EPSILON);
+    assert_eq!(clamped.reports.weather_city, "Chengdu");
+    assert_eq!(clamped.reports.weather_refresh_mins, 10);
+    assert_eq!(clamped.general.autostart_delay_secs, 300);
+
+    clamped.overlay.font_size_delta = 12.0;
+    clamped.reports.weather_refresh_mins = 999;
+    clamped.sanitize();
+    assert!((clamped.overlay.font_size_delta - 6.0).abs() < f32::EPSILON);
+    assert_eq!(clamped.reports.weather_refresh_mins, 180);
+
+    clamped.overlay.font_size_delta = f32::NAN;
+    clamped.sanitize();
+    assert!((clamped.overlay.font_size_delta - 0.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn sensor_presets_and_jvm_detection_helper() {
+    let mut sensors = SensorConfig::default();
+    assert!(sensors.effective_gpu_ext_sensors_enabled());
+
+    sensors.disable_gpu_ext_sensors = true;
+    assert!(!sensors.effective_gpu_ext_sensors_enabled());
+
+    sensors.reset_defaults();
+    assert_eq!(sensors, SensorConfig::default());
+    assert!(sensors.effective_gpu_ext_sensors_enabled());
+
+    sensors.apply_audio_compat_preset();
+    assert!(sensors.audio_compat_timer_mode);
+    assert!(sensors.disable_drive_scan);
+    assert!(sensors.disable_acpi_thermal);
+    assert!(sensors.safe_storage_mode);
+    assert!(sensors.disable_gpu_ext_sensors);
+    assert!(!sensors.gpu_hotspot_nvapi);
+    assert!(!sensors.effective_gpu_ext_sensors_enabled());
+
+    sensors.reset_defaults();
+    assert_eq!(sensors, SensorConfig::default());
+
+    assert!(GameDetectionConfig::is_generic_jvm_exe("javaw.exe"));
+    assert!(GameDetectionConfig::is_generic_jvm_exe("JAVA.EXE"));
+    assert!(GameDetectionConfig::is_generic_jvm_exe(
+        r"C:\Program Files\Java\jdk-21\bin\javaw.exe"
+    ));
+    assert!(GameDetectionConfig::is_generic_jvm_exe(
+        "D:/MC/runtime/bin/Java.exe"
+    ));
+    assert!(!GameDetectionConfig::is_generic_jvm_exe("javaw_custom.exe"));
+    assert!(!GameDetectionConfig::is_generic_jvm_exe("Minecraft.exe"));
+    assert!(!GameDetectionConfig::is_generic_jvm_exe(""));
+}
+
+#[test]
+fn new_ipc_variants_and_weather_cache_models_round_trip() {
+    let requests = vec![
+        IpcRequest::PinTargetProcess {
+            pid: 4242,
+            exe_name: "javaw.exe".to_string(),
+            exe_path: Some(r"D:\MC\runtime\bin\javaw.exe".to_string()),
+        },
+        IpcRequest::UnpinTargetProcess,
+        IpcRequest::GetCacheSummary,
+        IpcRequest::CleanupCache {
+            clear_logs: true,
+            vacuum_db: true,
+            clear_history: false,
+            prune_keep_latest: Some(20),
+        },
+    ];
+    for req in requests {
+        let line = encode_line(&req).expect("encode new ipc request");
+        let back: IpcRequest = decode_line(&line).expect("decode new ipc request");
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    let summary = CacheSummary {
+        log_bytes: 1024,
+        db_bytes: 4096,
+        wal_bytes: 512,
+        temp_bytes: 256,
+        session_count: 12,
+    };
+    let cleanup = CacheCleanupResult {
+        freed_bytes: 1792,
+        deleted_files: 3,
+        deleted_sessions: 4,
+    };
+    for resp in [
+        IpcResponse::CacheSummary(summary.clone()),
+        IpcResponse::CacheCleanup(cleanup.clone()),
+    ] {
+        let line = encode_line(&resp).expect("encode new ipc response");
+        let back: IpcResponse = decode_line(&line).expect("decode new ipc response");
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&resp).unwrap()
+        );
+    }
+
+    let weather = WeatherInfo {
+        city: "Chengdu".to_string(),
+        temp_c: 22.5,
+        condition: "Cloudy".to_string(),
+        updated_unix_ms: 1_760_000_000_000,
+    };
+    let snap = MetricsSnapshot {
+        weather: Some(weather.clone()),
+        ..Default::default()
+    };
+    let snap_json = serde_json::to_string(&snap).expect("encode snapshot with weather");
+    let snap_back: MetricsSnapshot = serde_json::from_str(&snap_json).expect("decode snapshot");
+    assert_eq!(snap_back.weather, Some(weather));
+
+    // Legacy MetricsSnapshot JSON without `weather` decodes to None.
+    let mut legacy_val = serde_json::to_value(MetricsSnapshot::default()).expect("to value");
+    legacy_val
+        .as_object_mut()
+        .expect("object")
+        .remove("weather");
+    let legacy_snap: MetricsSnapshot =
+        serde_json::from_value(legacy_val).expect("decode legacy snapshot");
+    assert_eq!(legacy_snap.weather, None);
 }

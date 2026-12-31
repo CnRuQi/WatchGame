@@ -577,6 +577,104 @@ FROM sessions s";
         Ok(deleted > 0)
     }
 
+    /// Delete older **ended** sessions (`end_time IS NOT NULL`), keeping the latest `keep_latest`
+    /// ended sessions ordered by `start_time DESC, id DESC`.
+    ///
+    /// Passing `keep_latest == 0` is a no-op and returns `Ok(0)`.
+    /// Active sessions (`end_time IS NULL`) are never touched.
+    pub fn prune_old_sessions(&mut self, keep_latest: u32) -> Result<u64> {
+        if keep_latest == 0 {
+            return Ok(0);
+        }
+
+        let tx = self.conn.transaction()?;
+        let to_delete: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM sessions \
+                 WHERE end_time IS NOT NULL \
+                 ORDER BY start_time DESC, id DESC \
+                 LIMIT -1 OFFSET ?1",
+            )?;
+            let rows = stmt.query_map(params![i64::from(keep_latest)], |row| row.get(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        if to_delete.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        let mut deleted: u64 = 0;
+        {
+            let mut del_samples = tx.prepare_cached("DELETE FROM samples WHERE session_id = ?1")?;
+            let mut del_snaps =
+                tx.prepare_cached("DELETE FROM process_snapshots WHERE session_id = ?1")?;
+            let mut del_session = tx.prepare_cached("DELETE FROM sessions WHERE id = ?1")?;
+            for id in &to_delete {
+                del_samples.execute(params![id])?;
+                del_snaps.execute(params![id])?;
+                deleted = deleted.saturating_add(del_session.execute(params![id])? as u64);
+            }
+        }
+        tx.commit()?;
+
+        for id in &to_delete {
+            self.session_starts.remove(id);
+        }
+        Ok(deleted)
+    }
+
+    /// Delete all **ended** sessions (`end_time IS NOT NULL`) along with their `samples` and
+    /// `process_snapshots`, leaving any active session untouched so in-flight writes never fail.
+    pub fn delete_all_sessions(&mut self) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let to_delete: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id FROM sessions WHERE end_time IS NOT NULL")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        if to_delete.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        tx.execute(
+            "DELETE FROM samples WHERE session_id IN (SELECT id FROM sessions WHERE end_time IS NOT NULL)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM process_snapshots WHERE session_id IN (SELECT id FROM sessions WHERE end_time IS NOT NULL)",
+            [],
+        )?;
+        let deleted = tx.execute("DELETE FROM sessions WHERE end_time IS NOT NULL", [])? as u64;
+        tx.commit()?;
+
+        for id in &to_delete {
+            self.session_starts.remove(id);
+        }
+        Ok(deleted)
+    }
+
+    /// Checkpoint WAL (`TRUNCATE`) and run `VACUUM` on disk-backed databases.
+    /// In-memory databases return `Ok(())` safely.
+    pub fn vacuum_and_checkpoint(&self) -> Result<()> {
+        if self.is_memory {
+            return Ok(());
+        }
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
+    }
+
     /// Export a session atomically to CSV or JSON. Returns the number of sample rows written.
     pub fn export_session(
         &self,

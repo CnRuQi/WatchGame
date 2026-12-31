@@ -27,6 +27,76 @@ fn draw_chart_backdrop(painter: &egui::Painter, rect: Rect, p: &MiuixPalette) {
     );
 }
 
+/// 无轴无网格迷你趋势线（对齐 nano-stat Sparkline 节奏），用于硬件总览卡 60 点实时走势。
+pub fn draw_sparkline(
+    ui: &mut Ui,
+    p: &MiuixPalette,
+    data: &[f32],
+    color: Color32,
+    max_val: f32,
+    height: f32,
+) {
+    let desired = egui::vec2(ui.available_width().max(48.0), height.max(20.0));
+    let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    let bg = if p.is_dark {
+        p.bg_inset
+    } else {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 8)
+    };
+    painter.rect_filled(rect, CornerRadius::same(8), bg);
+
+    if data.is_empty() {
+        return;
+    }
+
+    let plot = rect.shrink2(egui::vec2(2.0, 4.0));
+    let ceiling = if max_val.is_finite() && max_val > 0.0 {
+        max_val
+    } else {
+        data.iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(1.0_f32, f32::max)
+            .max(1.0)
+    };
+
+    let n = data.len();
+    let pts: Vec<Pos2> = if n == 1 {
+        let v = data[0].max(0.0);
+        let y = plot.bottom() - (v / ceiling).clamp(0.0, 1.0) * plot.height();
+        vec![Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)]
+    } else {
+        data.iter()
+            .enumerate()
+            .map(|(i, &raw)| {
+                let v = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+                let x = plot.left() + (i as f32 / (n - 1) as f32) * plot.width();
+                let y = plot.bottom() - (v / ceiling).clamp(0.0, 1.0) * plot.height();
+                Pos2::new(x, y)
+            })
+            .collect()
+    };
+
+    let fill_col = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        if p.is_dark { 42 } else { 30 },
+    );
+    for pair in pts.windows(2) {
+        let poly = vec![
+            pair[0],
+            pair[1],
+            Pos2::new(pair[1].x, rect.bottom() - 1.0),
+            Pos2::new(pair[0].x, rect.bottom() - 1.0),
+        ];
+        painter.add(egui::Shape::convex_polygon(poly, fill_col, Stroke::NONE));
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, color)));
+}
+
 pub fn draw_frametime_chart(ui: &mut Ui, p: &MiuixPalette, history: &[f32], height: f32) {
     let desired = egui::vec2(ui.available_width().max(120.0), height);
     let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());

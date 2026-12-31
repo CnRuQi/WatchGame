@@ -8,8 +8,8 @@ use wg_core::config::AppConfig;
 use wg_core::handle::open_process_wait_handle;
 use wg_core::ipc::{IpcRequest, IpcResponse};
 use wg_core::model::{
-    ExportFormat, MetricsSnapshot, ProcessEntry, SessionDetail, SessionSummary, StorageStats,
-    UpdateStateSnapshot, UpdateStatus,
+    CacheSummary, ExportFormat, MetricsSnapshot, ProcessEntry, SessionDetail, SessionSummary,
+    StorageStats, UpdateStateSnapshot, UpdateStatus,
 };
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -26,6 +26,7 @@ pub enum UiCmd {
     SetOverlayLocked(bool),
     ResetFpsLows,
     SetProcessScanActive(bool),
+    SetStatsPolling(bool),
     SetUpdatePolling(bool),
     RefreshProcesses,
     RefreshSessions,
@@ -45,6 +46,19 @@ pub enum UiCmd {
     DownloadUpdate,
     CancelUpdateDownload,
     ApplyDownloadedUpdate,
+    PinTargetProcess {
+        pid: u32,
+        exe_name: String,
+        exe_path: Option<String>,
+    },
+    UnpinTargetProcess,
+    RefreshCacheSummary,
+    CleanupCache {
+        clear_logs: bool,
+        vacuum_db: bool,
+        clear_history: bool,
+        prune_keep_latest: Option<u32>,
+    },
     ShutdownDaemon,
 }
 
@@ -58,6 +72,10 @@ pub struct UiSharedState {
     pub selected_detail: Option<SessionDetail>,
     pub top_processes: Vec<ProcessEntry>,
     pub storage_stats: Option<StorageStats>,
+    pub cache_summary: Option<CacheSummary>,
+    pub last_cleanup_msg: Option<String>,
+    pub available_fonts: Vec<String>,
+    pub connected_monitors: Vec<String>,
     pub update_state: Option<UpdateStateSnapshot>,
     pub toast: Option<(String, bool, Instant)>,
     pub config_dirty_sync: bool,
@@ -74,7 +92,12 @@ pub struct UiIpcClient {
 impl UiIpcClient {
     pub fn spawn(daemon_pid: Option<u32>, ctx: eframe::egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<UiCmd>();
-        let state = Arc::new(Mutex::new(UiSharedState::default()));
+        let initial_state = UiSharedState {
+            available_fonts: wg_overlay::list_available_hud_fonts(),
+            connected_monitors: wg_overlay::list_connected_monitors(),
+            ..Default::default()
+        };
+        let state = Arc::new(Mutex::new(initial_state));
         let stop = Arc::new(AtomicBool::new(false));
         let daemon_exited = Arc::new(AtomicBool::new(false));
 
@@ -98,8 +121,8 @@ impl UiIpcClient {
         };
         client.send(UiCmd::FetchConfig);
         client.send(UiCmd::RefreshSessions);
-        client.send(UiCmd::RefreshStorageStats);
         client.send(UiCmd::GetUpdateState);
+        client.send(UiCmd::RefreshCacheSummary);
         client
     }
 
@@ -127,6 +150,8 @@ impl UiIpcClient {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        let _ = ipc_server::send_request(&IpcRequest::SetOverlayPreview(false), 300);
+        let _ = ipc_server::send_request(&IpcRequest::SetStatsPolling(false), 300);
         let _ = ipc_server::send_request(&IpcRequest::SetProcessScanActive(false), 300);
     }
 }
@@ -171,6 +196,7 @@ fn ipc_worker_loop(
     let mut last_stats_poll = Instant::now() - Duration::from_secs(10);
     let mut last_update_poll = Instant::now() - Duration::from_secs(5);
     let mut proc_scan_active = false;
+    let mut stats_poll_active = false;
     let mut update_poll_active = false;
     let mut update_busy = false;
 
@@ -282,6 +308,13 @@ fn ipc_worker_loop(
                             .clear();
                     } else {
                         last_proc_poll = Instant::now() - Duration::from_secs(5);
+                    }
+                }
+                UiCmd::SetStatsPolling(active) => {
+                    stats_poll_active = active;
+                    let _ = ipc_server::send_request(&IpcRequest::SetStatsPolling(active), 1500);
+                    if active {
+                        last_stats_poll = Instant::now() - Duration::from_secs(10);
                     }
                 }
                 UiCmd::SetUpdatePolling(active) => {
@@ -487,6 +520,112 @@ fn ipc_worker_loop(
                         _ => {}
                     }
                 }
+                UiCmd::PinTargetProcess {
+                    pid,
+                    exe_name,
+                    exe_path,
+                } => match ipc_server::send_request(
+                    &IpcRequest::PinTargetProcess {
+                        pid,
+                        exe_name: exe_name.clone(),
+                        exe_path,
+                    },
+                    2500,
+                ) {
+                    Ok(IpcResponse::SessionStarted(info)) => {
+                        set_toast(
+                            &state,
+                            format!("已锁定监控目标: {} (PID {})", info.exe_name, info.pid),
+                            false,
+                        );
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_toast(&state, format!("监控绑定失败: {err}"), true)
+                    }
+                    Err(err) => set_toast(&state, err, true),
+                    _ => {}
+                },
+                UiCmd::UnpinTargetProcess => {
+                    match ipc_server::send_request(&IpcRequest::UnpinTargetProcess, 2000) {
+                        Ok(IpcResponse::Ack) => {
+                            set_toast(&state, "已停止手动监控并恢复自动检测", false);
+                        }
+                        Ok(IpcResponse::Error(err)) => set_toast(&state, err, true),
+                        Err(err) => set_toast(&state, err, true),
+                        _ => {}
+                    }
+                }
+                UiCmd::RefreshCacheSummary => {
+                    if let Ok(IpcResponse::CacheSummary(summary)) =
+                        ipc_server::send_request(&IpcRequest::GetCacheSummary, 2500)
+                    {
+                        state.lock().unwrap_or_else(|e| e.into_inner()).cache_summary = Some(summary);
+                    }
+                }
+                UiCmd::CleanupCache {
+                    clear_logs,
+                    vacuum_db,
+                    clear_history,
+                    prune_keep_latest,
+                } => match ipc_server::send_request(
+                    &IpcRequest::CleanupCache {
+                        clear_logs,
+                        vacuum_db,
+                        clear_history,
+                        prune_keep_latest,
+                    },
+                    10_000,
+                ) {
+                    Ok(IpcResponse::CacheCleanup(res)) => {
+                        let freed_kb = res.freed_bytes as f64 / 1024.0;
+                        let msg = if freed_kb >= 1024.0 {
+                            format!(
+                                "清理完成：释放 {:.2} MB，删文件 {} 个，删会话 {} 条",
+                                freed_kb / 1024.0,
+                                res.deleted_files,
+                                res.deleted_sessions
+                            )
+                        } else {
+                            format!(
+                                "清理完成：释放 {:.1} KB，删文件 {} 个，删会话 {} 条",
+                                freed_kb, res.deleted_files, res.deleted_sessions
+                            )
+                        };
+                        {
+                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            s.last_cleanup_msg = Some(msg.clone());
+                            if clear_history {
+                                s.sessions.clear();
+                                s.selected_detail = None;
+                            }
+                        }
+                        set_toast(&state, msg, false);
+                        if let Ok(IpcResponse::CacheSummary(summary)) =
+                            ipc_server::send_request(&IpcRequest::GetCacheSummary, 2500)
+                        {
+                            state.lock().unwrap_or_else(|e| e.into_inner()).cache_summary =
+                                Some(summary);
+                        }
+                        if let Ok(IpcResponse::StorageStats(stats)) =
+                            ipc_server::send_request(&IpcRequest::GetStorageStats, 2000)
+                        {
+                            state.lock().unwrap_or_else(|e| e.into_inner()).storage_stats =
+                                Some(stats);
+                        }
+                        if clear_history || prune_keep_latest.is_some() {
+                            if let Ok(IpcResponse::Sessions(list)) =
+                                ipc_server::send_request(&IpcRequest::ListSessions { limit: 100 }, 2000)
+                            {
+                                state.lock().unwrap_or_else(|e| e.into_inner()).sessions = list;
+                            }
+                        }
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_toast(&state, format!("清理失败: {err}"), true)
+                    }
+                    Err(err) => set_toast(&state, err, true),
+                    _ => {}
+                },
                 UiCmd::ShutdownDaemon => {
                     let _ = ipc_server::send_request(&IpcRequest::Shutdown, 2000);
                     daemon_exited.store(true, Ordering::Release);
@@ -541,7 +680,7 @@ fn ipc_worker_loop(
             }
         }
 
-        if now.duration_since(last_stats_poll) >= Duration::from_secs(5) {
+        if stats_poll_active && now.duration_since(last_stats_poll) >= Duration::from_secs(5) {
             last_stats_poll = now;
             if let Ok(IpcResponse::StorageStats(stats)) =
                 ipc_server::send_request(&IpcRequest::GetStorageStats, 1500)

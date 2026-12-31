@@ -143,6 +143,16 @@ enum WriteCmd {
         session_id: i64,
         reply: ReplyTx<bool>,
     },
+    PruneOldSessions {
+        keep_latest: u32,
+        reply: ReplyTx<u64>,
+    },
+    DeleteAllSessions {
+        reply: ReplyTx<u64>,
+    },
+    VacuumAndCheckpoint {
+        reply: ReplyTx<()>,
+    },
     ExportSession {
         session_id: i64,
         format: ExportFormat,
@@ -394,6 +404,22 @@ impl StorageHandle {
     /// Flush pending buffers, delete the session, and cascade-delete child rows.
     pub fn delete_session(&self, session_id: i64) -> Result<bool> {
         self.request(|reply| WriteCmd::DeleteSession { session_id, reply })
+    }
+
+    /// Flush pending buffers and prune older **ended** sessions, keeping `keep_latest` newest ones.
+    /// Passing `0` is a no-op and returns `Ok(0)`.
+    pub fn prune_old_sessions(&self, keep_latest: u32) -> Result<u64> {
+        self.request(|reply| WriteCmd::PruneOldSessions { keep_latest, reply })
+    }
+
+    /// Flush pending buffers and delete all **ended** sessions and their child rows.
+    pub fn delete_all_sessions(&self) -> Result<u64> {
+        self.request(|reply| WriteCmd::DeleteAllSessions { reply })
+    }
+
+    /// Flush pending buffers, checkpoint WAL (`TRUNCATE`), and run `VACUUM`.
+    pub fn vacuum_and_checkpoint(&self) -> Result<()> {
+        self.request(|reply| WriteCmd::VacuumAndCheckpoint { reply })
     }
 
     /// Flush pending buffers and atomically export a session to CSV or JSON.
@@ -682,6 +708,45 @@ fn writer_loop(
                 .and_then(|()| db.delete_session(session_id));
                 let _ = reply.send(res);
             }
+            WriteCmd::PruneOldSessions { keep_latest, reply } => {
+                let res = flush_buffers(
+                    &mut db,
+                    &mut pending_samples,
+                    &mut pending_snapshots,
+                    None,
+                    &mut last_flush,
+                    &mut backoff,
+                    &counters,
+                )
+                .and_then(|()| db.prune_old_sessions(keep_latest));
+                let _ = reply.send(res);
+            }
+            WriteCmd::DeleteAllSessions { reply } => {
+                let res = flush_buffers(
+                    &mut db,
+                    &mut pending_samples,
+                    &mut pending_snapshots,
+                    None,
+                    &mut last_flush,
+                    &mut backoff,
+                    &counters,
+                )
+                .and_then(|()| db.delete_all_sessions());
+                let _ = reply.send(res);
+            }
+            WriteCmd::VacuumAndCheckpoint { reply } => {
+                let res = flush_buffers(
+                    &mut db,
+                    &mut pending_samples,
+                    &mut pending_snapshots,
+                    None,
+                    &mut last_flush,
+                    &mut backoff,
+                    &counters,
+                )
+                .and_then(|()| db.vacuum_and_checkpoint());
+                let _ = reply.send(res);
+            }
             WriteCmd::ExportSession {
                 session_id,
                 format,
@@ -793,6 +858,15 @@ fn writer_loop(
                             let _ = reply.send(Err(StorageError::ChannelClosed));
                         }
                         WriteCmd::DeleteSession { reply, .. } => {
+                            let _ = reply.send(Err(StorageError::ChannelClosed));
+                        }
+                        WriteCmd::PruneOldSessions { reply, .. } => {
+                            let _ = reply.send(Err(StorageError::ChannelClosed));
+                        }
+                        WriteCmd::DeleteAllSessions { reply } => {
+                            let _ = reply.send(Err(StorageError::ChannelClosed));
+                        }
+                        WriteCmd::VacuumAndCheckpoint { reply } => {
                             let _ = reply.send(Err(StorageError::ChannelClosed));
                         }
                         WriteCmd::ExportSession { reply, .. } => {

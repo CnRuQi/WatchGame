@@ -4,7 +4,8 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use libloading::Library;
-use wg_core::model::{CpuMetrics, MetricsSnapshot, PowerMode};
+use wg_core::config::SensorConfig;
+use wg_core::model::{CpuMetrics, MetricsSnapshot, PawnIoStatus, PowerMode};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::System::Registry::{
@@ -18,20 +19,31 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::GetActiveProcessorCount;
 
 use crate::engine::MetricSource;
+use crate::pawnio::{PawnBackoff, PawnCpuReader};
 
 const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS: u32 = 8;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 const POWER_INFO_PROCESSOR_INFORMATION: u32 = 11;
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
 
+const CPU_TEMP_PAWNIO_SOURCE: &str = "PawnIO DTS";
 const CPU_TEMP_PDH_SOURCE: &str = "ACPI Thermal Zone (PDH)";
+const CPU_TEMP_DISABLED_SOURCE: &str = "disabled";
 const CPU_TEMP_UNAVAILABLE_SOURCE: &str = "unavailable (no sensor driver)";
+const PAWNIO_DISABLED_REASON: &str = "disabled by user";
+const DEBUG_LOG_INTERVAL: Duration = Duration::from_secs(1);
+const CPU_POWER_PAWNIO_SOURCE: &str = "PawnIO RAPL";
+const CPU_POWER_PDH_SOURCE: &str = "PDH EMI";
+const CPU_POWER_UNAVAILABLE_SOURCE: &str = "unavailable";
+const CPU_USAGE_PDH_SOURCE: &str = "PDH Utility";
+const CPU_USAGE_NT_SOURCE: &str = "NT Time";
 
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
 const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
 const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
+const PDH_MIN_PRIME_DELAY: Duration = Duration::from_millis(50);
 
 const PDH_ARRAY_INIT_U64_LEN: usize = 256;
 const PDH_ARRAY_MAX_U64_LEN: usize = 131_072;
@@ -40,7 +52,8 @@ const PDH_MAX_ARRAY_RETRIES: usize = 3;
 const PDH_ENERGY_METER_PATH: &str = r"\Energy Meter(*)\Power";
 const PDH_THERMAL_HP_PATH: &str = r"\Thermal Zone Information(*)\High Precision Temperature";
 const PDH_THERMAL_STD_PATH: &str = r"\Thermal Zone Information(*)\Temperature";
-const PDH_PERF_PCT_PATH: &str = r"\Processor Information(_Total)\% Processor Performance";
+const PDH_UTIL_PCT_PATH: &str = r"\Processor Information(*)\% Processor Utility";
+const PDH_PERF_PCT_PATH: &str = r"\Processor Information(*)\% Processor Performance";
 
 const MIN_VALID_TEMP_C: f64 = 15.0;
 const MAX_VALID_TEMP_C: f64 = 115.0;
@@ -61,8 +74,6 @@ type PdhCloseQueryFn = unsafe extern "system" fn(usize) -> u32;
 type PdhAddEnglishCounterWFn =
     unsafe extern "system" fn(usize, *const u16, usize, *mut usize) -> u32;
 type PdhCollectQueryDataFn = unsafe extern "system" fn(usize) -> u32;
-type PdhGetFormattedCounterValueFn =
-    unsafe extern "system" fn(usize, u32, *mut u32, *mut PdhFmtCounterValue) -> u32;
 type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(
     usize,
     u32,
@@ -103,7 +114,6 @@ struct OwnedPdhQuery {
     close_query: PdhCloseQueryFn,
     add_english_counter_w: PdhAddEnglishCounterWFn,
     collect_query_data: PdhCollectQueryDataFn,
-    get_formatted_counter_value: PdhGetFormattedCounterValueFn,
     get_formatted_counter_array_w: PdhGetFormattedCounterArrayWFn,
 }
 
@@ -117,10 +127,6 @@ impl OwnedPdhQuery {
             *unsafe { lib.get::<PdhAddEnglishCounterWFn>(b"PdhAddEnglishCounterW\0") }.ok()?;
         let collect_query_data =
             *unsafe { lib.get::<PdhCollectQueryDataFn>(b"PdhCollectQueryData\0") }.ok()?;
-        let get_formatted_counter_value = *unsafe {
-            lib.get::<PdhGetFormattedCounterValueFn>(b"PdhGetFormattedCounterValue\0")
-        }
-        .ok()?;
         let get_formatted_counter_array_w = *unsafe {
             lib.get::<PdhGetFormattedCounterArrayWFn>(b"PdhGetFormattedCounterArrayW\0")
         }
@@ -138,7 +144,6 @@ impl OwnedPdhQuery {
             close_query,
             add_english_counter_w,
             collect_query_data,
-            get_formatted_counter_value,
             get_formatted_counter_array_w,
         })
     }
@@ -157,24 +162,6 @@ impl OwnedPdhQuery {
 
     fn collect(&self) -> bool {
         unsafe { (self.collect_query_data)(self.query_id) == 0 }
-    }
-
-    fn get_formatted_double(&self, counter_id: usize) -> Option<f64> {
-        let mut counter_type: u32 = 0;
-        let mut value = PdhFmtCounterValue::default();
-        let status = unsafe {
-            (self.get_formatted_counter_value)(
-                counter_id,
-                PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
-                &mut counter_type,
-                &mut value,
-            )
-        };
-        if status == 0 && is_valid_pdh_status(value.c_status) && value.double_value.is_finite() {
-            Some(value.double_value)
-        } else {
-            None
-        }
     }
 
     /// Fetch counter array items into a reusable 8-byte-aligned `u64` buffer.
@@ -259,85 +246,260 @@ fn read_wide_cstr_bounded(ptr: *const u16, base: *const u8, buf_end: *const u8, 
     }
 }
 
+/// Parsed `\Processor Information(*)` instance name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcInstance {
+    Total,
+    GroupCore { group: usize, index: usize },
+}
+
+/// Parse a PDH `\Processor Information(*)` instance name.
+///
+/// Maps `"_Total"` -> `Total`, `"<group>,<idx>"` -> `GroupCore`, and ignores `"<group>,_Total"`.
+pub fn parse_processor_instance_name(name: &str) -> Option<ProcInstance> {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("_Total") {
+        return Some(ProcInstance::Total);
+    }
+    let (group_str, idx_str) = trimmed.split_once(',')?;
+    if idx_str.eq_ignore_ascii_case("_Total") {
+        return None;
+    }
+    let group = group_str.parse::<usize>().ok()?;
+    let index = idx_str.parse::<usize>().ok()?;
+    Some(ProcInstance::GroupCore { group, index })
+}
+
+/// Clamp raw PDH `% Processor Utility` (read with `PDH_FMT_NOCAP100`) to `0.0..=100.0`.
+#[inline]
+pub fn clamp_processor_utility_pct(raw: f64) -> Option<f32> {
+    if !raw.is_finite() || raw < 0.0 {
+        return None;
+    }
+    Some(raw.clamp(0.0, 100.0) as f32)
+}
+
 /// Persistent PDH sensor bundle keeping a single query handle and reusable buffers.
 struct PdhCpuSensors {
     query: OwnedPdhQuery,
+    includes_acpi_thermal: bool,
     energy_counter: Option<usize>,
     tz_hp_counter: Option<usize>,
     tz_std_counter: Option<usize>,
+    util_pct_counter: Option<usize>,
     perf_pct_counter: Option<usize>,
     array_buf: Vec<u64>,
     temp_vals: Vec<f64>,
     name_scratch: String,
+    group_offsets: Vec<usize>,
+    per_core_util: Vec<Option<f32>>,
+    per_core_perf_pct: Vec<Option<f64>>,
     has_baseline: bool,
+    primed_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct PdhCpuReading {
     power_w: Option<f32>,
+    pp0_power_w: Option<f32>,
     temp_c: Option<f32>,
-    perf_pct: Option<f64>,
+    total_util_pct: Option<f32>,
+    total_perf_pct: Option<f64>,
+    has_per_core_util: bool,
+    has_per_core_perf: bool,
 }
 
 impl PdhCpuSensors {
-    fn open() -> Option<Self> {
+    fn open(include_acpi_thermal: bool) -> Option<Self> {
         let query = OwnedPdhQuery::open()?;
         let energy_counter = query.add_english_counter(PDH_ENERGY_METER_PATH);
-        let tz_hp_counter = query.add_english_counter(PDH_THERMAL_HP_PATH);
-        let tz_std_counter = query.add_english_counter(PDH_THERMAL_STD_PATH);
+        let (tz_hp_counter, tz_std_counter) = if include_acpi_thermal {
+            (
+                query.add_english_counter(PDH_THERMAL_HP_PATH),
+                query.add_english_counter(PDH_THERMAL_STD_PATH),
+            )
+        } else {
+            (None, None)
+        };
+        let util_pct_counter = query.add_english_counter(PDH_UTIL_PCT_PATH);
         let perf_pct_counter = query.add_english_counter(PDH_PERF_PCT_PATH);
 
         if energy_counter.is_none()
             && tz_hp_counter.is_none()
             && tz_std_counter.is_none()
+            && util_pct_counter.is_none()
             && perf_pct_counter.is_none()
         {
             return None;
         }
 
-        // Prime baseline sample so rate/percentage counters are ready on the first poll.
+        // Prime baseline sample; only record baseline when collect actually succeeds.
         let has_baseline = query.collect();
+        let primed_at = has_baseline.then(Instant::now);
 
         Some(Self {
             query,
+            includes_acpi_thermal: include_acpi_thermal,
             energy_counter,
             tz_hp_counter,
             tz_std_counter,
+            util_pct_counter,
             perf_pct_counter,
             array_buf: Vec::with_capacity(PDH_ARRAY_INIT_U64_LEN),
             temp_vals: Vec::with_capacity(16),
             name_scratch: String::with_capacity(64),
+            group_offsets: Vec::new(),
+            per_core_util: Vec::new(),
+            per_core_perf_pct: Vec::new(),
             has_baseline,
+            primed_at,
         })
     }
 
-    fn sample(&mut self) -> PdhCpuReading {
+    fn sample(&mut self, logical_count: usize, read_acpi_thermal: bool) -> PdhCpuReading {
         if !self.query.collect() {
             return PdhCpuReading::default();
         }
         if !self.has_baseline {
             self.has_baseline = true;
+            self.primed_at = Some(Instant::now());
+            return PdhCpuReading::default();
         }
 
-        let power_w = self.sample_power_w();
-        let temp_c = self
-            .sample_thermal_zone(self.tz_hp_counter, true)
-            .or_else(|| self.sample_thermal_zone(self.tz_std_counter, false));
-        let perf_pct = self
-            .perf_pct_counter
-            .and_then(|c| self.query.get_formatted_double(c))
-            .filter(|v| v.is_finite() && (MIN_VALID_PERF_PCT..=MAX_VALID_PERF_PCT).contains(v));
+        let (power_w, pp0_power_w) = self.sample_power_w();
+        let temp_c = if read_acpi_thermal {
+            self.sample_thermal_zone(self.tz_hp_counter, true)
+                .or_else(|| self.sample_thermal_zone(self.tz_std_counter, false))
+        } else {
+            None
+        };
+
+        let is_primed = self
+            .primed_at
+            .is_some_and(|t| t.elapsed() >= PDH_MIN_PRIME_DELAY);
+        if !is_primed {
+            return PdhCpuReading {
+                power_w,
+                pp0_power_w,
+                temp_c,
+                ..Default::default()
+            };
+        }
+
+        let (total_util_pct, has_per_core_util) = self.sample_utility_array(logical_count);
+        let (total_perf_pct, has_per_core_perf) = self.sample_perf_array(logical_count);
 
         PdhCpuReading {
             power_w,
+            pp0_power_w,
             temp_c,
-            perf_pct,
+            total_util_pct,
+            total_perf_pct,
+            has_per_core_util,
+            has_per_core_perf,
         }
     }
 
-    fn sample_power_w(&mut self) -> Option<f32> {
-        let counter = self.energy_counter?;
-        let (item_count, used_bytes) = self.query.get_formatted_array(counter, &mut self.array_buf)?;
+    fn sample_utility_array(&mut self, logical_count: usize) -> (Option<f32>, bool) {
+        self.per_core_util.clear();
+        self.per_core_util.resize(logical_count, None);
+
+        let Some(counter) = self.util_pct_counter else {
+            return (None, false);
+        };
+        let Some((item_count, used_bytes)) =
+            self.query.get_formatted_array(counter, &mut self.array_buf)
+        else {
+            return (None, false);
+        };
+
+        let base = self.array_buf.as_ptr() as *const u8;
+        let buf_end = unsafe { base.add(used_bytes) };
+        let items = unsafe {
+            std::slice::from_raw_parts(base as *const PdhFmtCounterValueItemW, item_count)
+        };
+
+        let mut total = None;
+        let mut any_core = false;
+        for item in items {
+            if !is_valid_pdh_status(item.fmt_value.c_status) {
+                continue;
+            }
+            let Some(clamped) = clamp_processor_utility_pct(item.fmt_value.double_value) else {
+                continue;
+            };
+            read_wide_cstr_bounded(item.sz_name, base, buf_end, &mut self.name_scratch);
+            match parse_processor_instance_name(&self.name_scratch) {
+                Some(ProcInstance::Total) => total = Some(clamped),
+                Some(ProcInstance::GroupCore { group, index }) => {
+                    let logical_idx =
+                        group_base_offset(group, &mut self.group_offsets).saturating_add(index);
+                    if let Some(slot) = self.per_core_util.get_mut(logical_idx) {
+                        *slot = Some(clamped);
+                        any_core = true;
+                    }
+                }
+                None => {}
+            }
+        }
+        (total, any_core)
+    }
+
+    fn sample_perf_array(&mut self, logical_count: usize) -> (Option<f64>, bool) {
+        self.per_core_perf_pct.clear();
+        self.per_core_perf_pct.resize(logical_count, None);
+
+        let Some(counter) = self.perf_pct_counter else {
+            return (None, false);
+        };
+        let Some((item_count, used_bytes)) =
+            self.query.get_formatted_array(counter, &mut self.array_buf)
+        else {
+            return (None, false);
+        };
+
+        let base = self.array_buf.as_ptr() as *const u8;
+        let buf_end = unsafe { base.add(used_bytes) };
+        let items = unsafe {
+            std::slice::from_raw_parts(base as *const PdhFmtCounterValueItemW, item_count)
+        };
+
+        let mut total = None;
+        let mut any_core = false;
+        for item in items {
+            if !is_valid_pdh_status(item.fmt_value.c_status) {
+                continue;
+            }
+            let val = item.fmt_value.double_value;
+            if !val.is_finite() || !(MIN_VALID_PERF_PCT..=MAX_VALID_PERF_PCT).contains(&val) {
+                continue;
+            }
+            read_wide_cstr_bounded(item.sz_name, base, buf_end, &mut self.name_scratch);
+            match parse_processor_instance_name(&self.name_scratch) {
+                Some(ProcInstance::Total) => total = Some(val),
+                Some(ProcInstance::GroupCore { group, index }) => {
+                    let logical_idx =
+                        group_base_offset(group, &mut self.group_offsets).saturating_add(index);
+                    if let Some(slot) = self.per_core_perf_pct.get_mut(logical_idx) {
+                        *slot = Some(val);
+                        any_core = true;
+                    }
+                }
+                None => {}
+            }
+        }
+        (total, any_core)
+    }
+
+    fn sample_power_w(&mut self) -> (Option<f32>, Option<f32>) {
+        let Some(counter) = self.energy_counter else {
+            return (None, None);
+        };
+        let Some((item_count, used_bytes)) =
+            self.query.get_formatted_array(counter, &mut self.array_buf)
+        else {
+            return (None, None);
+        };
         let base = self.array_buf.as_ptr() as *const u8;
         // SAFETY: `used_bytes <= array_buf.len() * size_of::<u64>()` and `item_count * size_of::<Item>() <= used_bytes`.
         let buf_end = unsafe { base.add(used_bytes) };
@@ -365,7 +527,7 @@ impl PdhCpuSensors {
                 EnergyMeterTier::Other => {}
             }
         }
-        best_pkg.or(best_pp0)
+        (best_pkg.or(best_pp0), best_pp0)
     }
 
     fn sample_thermal_zone(&mut self, counter: Option<usize>, is_high_precision: bool) -> Option<f32> {
@@ -434,6 +596,7 @@ pub struct CpuTopology {
     pub logical_count: usize,
     pub per_core_is_p_core: Vec<bool>,
     pub has_hybrid: bool,
+    pub cores: Vec<PhysicalCoreInfo>,
 }
 
 /// RAII guard for Win32 registry `HKEY`.
@@ -506,6 +669,7 @@ pub fn parse_pe_topology(cores: &[PhysicalCoreInfo], total_logical: usize) -> Cp
             logical_count: count,
             per_core_is_p_core: vec![true; count],
             has_hybrid: false,
+            cores: Vec::new(),
         };
     }
 
@@ -545,6 +709,7 @@ pub fn parse_pe_topology(cores: &[PhysicalCoreInfo], total_logical: usize) -> Cp
         logical_count,
         per_core_is_p_core,
         has_hybrid,
+        cores: cores.to_vec(),
     }
 }
 
@@ -723,6 +888,31 @@ pub fn calibrate_turbo_clock_mhz(base_max_mhz: f32, perf_pct: f64) -> Option<f32
     }
     let eff = (base_max_mhz as f64) * (perf_pct / 100.0);
     Some(eff.clamp(MIN_CALIBRATED_MHZ, MAX_CALIBRATED_MHZ) as f32)
+}
+
+/// Apply per-core PDH `% Processor Performance` calibration directly against each core's `max_mhz`.
+///
+/// Eliminates P/E turbo distortion caused by scaling against a global `_Total` ratio when
+/// `CallNtPowerInformation(11)` reports identical `MaxMhz` across P- and E-cores.
+pub fn apply_per_core_perf_clocks(
+    per_core_clocks: &mut [f32],
+    per_core_max_mhz: &[f32],
+    per_core_perf_pct: &[Option<f64>],
+) -> Option<f32> {
+    let mut sum = 0.0f64;
+    let mut cnt = 0usize;
+    for (i, clk) in per_core_clocks.iter_mut().enumerate() {
+        let Some(perf_pct) = per_core_perf_pct.get(i).copied().flatten() else {
+            continue;
+        };
+        let max_mhz = per_core_max_mhz.get(i).copied().unwrap_or(0.0);
+        if let Some(eff) = calibrate_turbo_clock_mhz(max_mhz, perf_pct) {
+            *clk = eff;
+            sum += eff as f64;
+            cnt += 1;
+        }
+    }
+    (cnt > 0).then(|| (sum / cnt as f64) as f32)
 }
 
 /// Apply turbo calibration proportionally across `per_core_clocks` and return calibrated average MHz.
@@ -933,27 +1123,61 @@ fn group_base_offset(group: usize, cache: &mut Vec<usize>) -> usize {
     cache[group]
 }
 
+/// Resolve CPU temperature value and source label according to PawnIO and ACPI flags.
+pub fn select_cpu_temp_source(
+    pawn_temp_c: Option<f32>,
+    pdh_temp_c: Option<f32>,
+    enable_pawnio_msr: bool,
+    disable_acpi_thermal: bool,
+) -> (Option<f32>, &'static str) {
+    if enable_pawnio_msr {
+        if let Some(t) = pawn_temp_c {
+            return (Some(t), CPU_TEMP_PAWNIO_SOURCE);
+        }
+    }
+    if !disable_acpi_thermal {
+        if let Some(t) = pdh_temp_c {
+            return (Some(t), CPU_TEMP_PDH_SOURCE);
+        }
+        return (None, CPU_TEMP_UNAVAILABLE_SOURCE);
+    }
+    if !enable_pawnio_msr {
+        (None, CPU_TEMP_DISABLED_SOURCE)
+    } else {
+        (None, CPU_TEMP_UNAVAILABLE_SOURCE)
+    }
+}
+
 /// Low-overhead CPU collector combining:
 /// - `HKLM\...\CentralProcessor\0\ProcessorNameString` (cached once)
 /// - `GetLogicalProcessorInformationEx(RelationProcessorCore)` (P/E core split)
-/// - dynamic `ntdll.dll!NtQuerySystemInformation(8)` (total + per-core usage)
-/// - dynamic `powrprof.dll!CallNtPowerInformation(11)` (base/current per-core clock MHz)
-/// - persistent single-handle RAII PDH query (`Energy Meter`, `Thermal Zone`, `% Processor Performance`).
+/// - Optional PawnIO direct IOCTL (`IntelMSR.bin` / `AMDFamily17.bin`) for per-core DTS and RAPL
+/// - dynamic `ntdll.dll!NtQuerySystemInformation(8)` (`% Processor Time` fallback/comparison)
+/// - dynamic `powrprof.dll!CallNtPowerInformation(11)` (per-core `MaxMhz`/base clock)
+/// - persistent single-handle RAII PDH query (`Energy Meter`, optional `Thermal Zone`, wildcard Utility & Performance).
 pub struct CpuCollector {
     model_name: String,
     topology: CpuTopology,
+    sensor_config: SensorConfig,
     ntdll: Option<NtDllHandle>,
     powrprof: Option<PowrProfHandle>,
     pdh: Option<PdhCpuSensors>,
+    pawn: Option<PawnCpuReader>,
+    pawn_backoff: PawnBackoff,
     perf_buf: Vec<SystemProcessorPerformanceInformation>,
     power_buf: Vec<ProcessorPowerInformation>,
     prev_samples: Vec<CpuTimeSample>,
     curr_samples: Vec<CpuTimeSample>,
     max_clocks_buf: Vec<f32>,
+    last_debug_log: Option<Instant>,
 }
 
 impl CpuCollector {
     pub fn new() -> Self {
+        Self::new_with_sensor_config(SensorConfig::default())
+    }
+
+    pub fn new_with_sensor_config(sensor_config: SensorConfig) -> Self {
         let model_name = read_cpu_model_name();
         let detected_logical = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -962,17 +1186,27 @@ impl CpuCollector {
         let topology = parse_pe_topology(&cores, detected_logical);
         let logical = topology.logical_count.max(1);
 
+        let mut pawn_backoff = PawnBackoff::new();
+        if !sensor_config.enable_pawnio_msr {
+            pawn_backoff.set_disabled(PAWNIO_DISABLED_REASON);
+        }
+
+        let include_acpi_thermal = !sensor_config.disable_acpi_thermal;
         let mut collector = Self {
             model_name,
             topology,
+            sensor_config,
             ntdll: NtDllHandle::load(),
             powrprof: PowrProfHandle::load(),
-            pdh: PdhCpuSensors::open(),
+            pdh: PdhCpuSensors::open(include_acpi_thermal),
+            pawn: None,
+            pawn_backoff,
             perf_buf: vec![SystemProcessorPerformanceInformation::default(); logical],
             power_buf: vec![ProcessorPowerInformation::default(); logical],
             prev_samples: Vec::with_capacity(logical),
             curr_samples: Vec::with_capacity(logical),
             max_clocks_buf: Vec::with_capacity(logical),
+            last_debug_log: None,
         };
         // Prime initial cumulative counter baseline so the first caller poll after a brief pause
         // already reflects real CPU utilization.
@@ -980,6 +1214,52 @@ impl CpuCollector {
             collector.prev_samples = samples;
         }
         collector
+    }
+
+    pub fn sensor_config(&self) -> &SensorConfig {
+        &self.sensor_config
+    }
+
+    /// Apply updated `SensorConfig` flags immediately (releasing PawnIO or rebuilding PDH query
+    /// without ACPI Thermal Zone counters when disabled).
+    pub fn apply_sensor_config(&mut self, cfg: &SensorConfig) {
+        let prev_enable_pawn = self.sensor_config.enable_pawnio_msr;
+        let prev_disable_acpi = self.sensor_config.disable_acpi_thermal;
+        let prev_debug = self.sensor_config.debug_mode;
+        self.sensor_config = cfg.clone();
+
+        if !cfg.enable_pawnio_msr {
+            let released = self.pawn.take().is_some();
+            self.pawn_backoff.set_disabled(PAWNIO_DISABLED_REASON);
+            if released || prev_enable_pawn || cfg.debug_mode {
+                tracing::info!(
+                    released_handle = released,
+                    "CPU PawnIO MSR disabled by configuration"
+                );
+            }
+        } else if !prev_enable_pawn {
+            self.pawn_backoff.reset_for_reenable();
+            if cfg.debug_mode {
+                tracing::info!("CPU PawnIO MSR re-enabled by configuration");
+            }
+        }
+
+        let want_acpi = !cfg.disable_acpi_thermal;
+        let need_pdh_rebuild = self
+            .pdh
+            .as_ref()
+            .is_some_and(|p| p.includes_acpi_thermal != want_acpi);
+        if need_pdh_rebuild {
+            self.pdh = None;
+            self.pdh = PdhCpuSensors::open(want_acpi);
+        }
+        if (prev_disable_acpi != cfg.disable_acpi_thermal) && (cfg.debug_mode || prev_debug) {
+            tracing::info!(
+                disable_acpi_thermal = cfg.disable_acpi_thermal,
+                rebuilt_pdh = need_pdh_rebuild,
+                "CPU ACPI Thermal Zone polling config updated"
+            );
+        }
     }
 
     pub fn topology(&self) -> &CpuTopology {
@@ -990,8 +1270,13 @@ impl CpuCollector {
         &self.model_name
     }
 
+    pub fn pawnio_status(&self) -> &PawnIoStatus {
+        self.pawn_backoff.status()
+    }
+
     pub fn sample(&mut self) -> CpuMetrics {
-        let (total_usage_pct, per_core_usage_pct) = match self.query_perf_counters() {
+        let now = Instant::now();
+        let (nt_total_usage_pct, mut per_core_usage_pct) = match self.query_perf_counters() {
             Some(curr) => {
                 let res = if self.prev_samples.is_empty() {
                     (0.0, vec![0.0; curr.len()])
@@ -1004,15 +1289,77 @@ impl CpuCollector {
             None => (0.0, vec![0.0; self.topology.logical_count]),
         };
 
+        let logical_count = per_core_usage_pct.len().max(self.topology.logical_count);
+        let read_acpi_thermal = !self.sensor_config.disable_acpi_thermal;
         let pdh_reading = self
             .pdh
             .as_mut()
-            .map(PdhCpuSensors::sample)
+            .map(|pdh| pdh.sample(logical_count, read_acpi_thermal))
             .unwrap_or_default();
 
+        if !self.sensor_config.enable_pawnio_msr {
+            if self.pawn.take().is_some() {
+                tracing::info!("CPU PawnIO MSR handle released during sample");
+            }
+            self.pawn_backoff.set_disabled(PAWNIO_DISABLED_REASON);
+        } else if self.pawn.is_none() && self.pawn_backoff.should_try_open() {
+            let (reader, status) = PawnCpuReader::try_open_with_enabled(
+                true,
+                &self.topology,
+                &self.model_name,
+            );
+            let opened = reader.is_some();
+            self.pawn = reader;
+            self.pawn_backoff.record_outcome(opened, status);
+        }
+
+        let pawn_reading = if self.sensor_config.enable_pawnio_msr {
+            self.pawn
+                .as_mut()
+                .map(|reader| reader.sample(now, &self.topology))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+
+        let (total_usage_pct, usage_source) = if let Some(util) = pdh_reading.total_util_pct {
+            (util.clamp(0.0, 100.0), CPU_USAGE_PDH_SOURCE.to_string())
+        } else {
+            (nt_total_usage_pct, CPU_USAGE_NT_SOURCE.to_string())
+        };
+
+        if pdh_reading.has_per_core_util {
+            if let Some(pdh) = self.pdh.as_ref() {
+                for (dst, src) in per_core_usage_pct.iter_mut().zip(pdh.per_core_util.iter()) {
+                    if let Some(util) = src {
+                        *dst = util.clamp(0.0, 100.0);
+                    }
+                }
+            }
+        }
+
         let (mut per_core_clock_mhz, base_max_mhz) = self.query_clocks_mhz();
-        let avg_clock_mhz = if let Some(calibrated) = pdh_reading.perf_pct.and_then(|pct| {
-            apply_turbo_calibration(&mut per_core_clock_mhz, &self.max_clocks_buf, base_max_mhz, pct)
+        let per_core_avg = if pdh_reading.has_per_core_perf {
+            self.pdh.as_ref().and_then(|pdh| {
+                apply_per_core_perf_clocks(
+                    &mut per_core_clock_mhz,
+                    &self.max_clocks_buf,
+                    &pdh.per_core_perf_pct,
+                )
+            })
+        } else {
+            None
+        };
+
+        let avg_clock_mhz = if let Some(avg) = per_core_avg {
+            avg
+        } else if let Some(calibrated) = pdh_reading.total_perf_pct.and_then(|pct| {
+            apply_turbo_calibration(
+                &mut per_core_clock_mhz,
+                &self.max_clocks_buf,
+                base_max_mhz,
+                pct,
+            )
         }) {
             calibrated
         } else {
@@ -1048,11 +1395,44 @@ impl CpuCollector {
         let mut per_core_is_p_core = self.topology.per_core_is_p_core.clone();
         per_core_is_p_core.resize(core_len, true);
 
-        let temp_source = if pdh_reading.temp_c.is_some() {
-            CPU_TEMP_PDH_SOURCE.to_string()
-        } else {
-            CPU_TEMP_UNAVAILABLE_SOURCE.to_string()
-        };
+        let (temp_c, temp_source_str) = select_cpu_temp_source(
+            pawn_reading.pkg_temp_c.or(pawn_reading.core_max_temp_c),
+            pdh_reading.temp_c,
+            self.sensor_config.enable_pawnio_msr,
+            self.sensor_config.disable_acpi_thermal,
+        );
+        let temp_source = temp_source_str.to_string();
+
+        let (power_w, power_source) =
+            if let Some(p) = pawn_reading.pkg_power_w.or(pawn_reading.pp0_power_w) {
+                (Some(p), CPU_POWER_PAWNIO_SOURCE.to_string())
+            } else if let Some(p) = pdh_reading.power_w {
+                (Some(p), CPU_POWER_PDH_SOURCE.to_string())
+            } else {
+                (None, CPU_POWER_UNAVAILABLE_SOURCE.to_string())
+            };
+
+        let power_pp0_w = pawn_reading.pp0_power_w.or(pdh_reading.pp0_power_w);
+
+        if self.sensor_config.debug_mode
+            && self
+                .last_debug_log
+                .is_none_or(|last| now.saturating_duration_since(last) >= DEBUG_LOG_INTERVAL)
+        {
+            self.last_debug_log = Some(now);
+            tracing::debug!(
+                usage_pct = total_usage_pct,
+                usage_source = %usage_source,
+                temp_c = ?temp_c,
+                temp_source = %temp_source,
+                power_w = ?power_w,
+                power_source = %power_source,
+                pawnio_enabled = self.sensor_config.enable_pawnio_msr,
+                acpi_thermal_disabled = self.sensor_config.disable_acpi_thermal,
+                pawnio_status = ?self.pawn_backoff.status(),
+                "cpu sensor debug summary"
+            );
+        }
 
         CpuMetrics {
             model_name: self.model_name.clone(),
@@ -1067,9 +1447,16 @@ impl CpuCollector {
             p_core_clock_mhz,
             e_core_clock_mhz,
             per_core_clock_mhz,
-            temp_c: pdh_reading.temp_c,
-            power_w: pdh_reading.power_w,
+            temp_c,
+            power_w,
             temp_source,
+            p_core_temp_c: pawn_reading.p_core_temp_c,
+            e_core_temp_c: pawn_reading.e_core_temp_c,
+            power_pp0_w,
+            time_usage_pct: Some(nt_total_usage_pct),
+            usage_source,
+            power_source,
+            pawnio_status: self.pawn_backoff.status().clone(),
         }
     }
 
@@ -1225,6 +1612,10 @@ impl MetricSource for CpuCollector {
     fn refresh(&mut self, _now: Instant, _mode: PowerMode, snapshot: &mut MetricsSnapshot) {
         snapshot.cpu = self.sample();
     }
+
+    fn update_sensor_config(&mut self, cfg: &SensorConfig) {
+        self.apply_sensor_config(cfg);
+    }
 }
 
 #[cfg(test)]
@@ -1379,5 +1770,41 @@ mod tests {
         assert!((per_core[0] - 75.0).abs() < 0.01);
         assert!((per_core[1] - 0.0).abs() < 0.01);
         assert!((total - 37.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn pdh_processor_instance_and_clamp() {
+        assert_eq!(parse_processor_instance_name("_Total"), Some(ProcInstance::Total));
+        assert_eq!(parse_processor_instance_name("0,_Total"), None);
+        assert_eq!(parse_processor_instance_name("1,_Total"), None);
+        assert_eq!(
+            parse_processor_instance_name("0,12"),
+            Some(ProcInstance::GroupCore {
+                group: 0,
+                index: 12
+            })
+        );
+        assert_eq!(
+            parse_processor_instance_name("1,3"),
+            Some(ProcInstance::GroupCore { group: 1, index: 3 })
+        );
+        assert_eq!(parse_processor_instance_name("invalid"), None);
+        assert_eq!(parse_processor_instance_name("0,abc"), None);
+
+        assert_eq!(clamp_processor_utility_pct(135.0), Some(100.0));
+        assert_eq!(clamp_processor_utility_pct(42.5), Some(42.5));
+        assert_eq!(clamp_processor_utility_pct(0.0), Some(0.0));
+        assert_eq!(clamp_processor_utility_pct(-1.0), None);
+        assert_eq!(clamp_processor_utility_pct(f64::NAN), None);
+
+        // Independent P/E per-core % Processor Performance calibration with identical MaxMhz=2700.
+        let max_clocks = [2700.0_f32, 2700.0_f32];
+        let mut clocks = [2700.0_f32, 1995.0_f32];
+        let perf_pcts = [Some(144.0_f64), Some(121.0_f64)];
+        let avg = apply_per_core_perf_clocks(&mut clocks, &max_clocks, &perf_pcts)
+            .expect("per-core calibrated avg");
+        assert!((clocks[0] - 3888.0).abs() < 1.0, "P-core={}", clocks[0]);
+        assert!((clocks[1] - 3267.0).abs() < 1.0, "E-core={}", clocks[1]);
+        assert!((avg - 3577.5).abs() < 1.0, "avg={avg}");
     }
 }

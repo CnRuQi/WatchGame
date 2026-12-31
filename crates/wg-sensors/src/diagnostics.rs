@@ -100,6 +100,9 @@ impl SelfDiagnosticsCollector {
             uptime_secs: self.start_instant.elapsed().as_secs(),
             is_elevated: self.is_elevated,
             history: self.history.iter().cloned().collect(),
+            etw_events_lost: 0,
+            etw_buffers_lost: 0,
+            etw_decode_fallback_count: 0,
         }
     }
 

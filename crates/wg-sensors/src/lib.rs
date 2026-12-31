@@ -6,17 +6,21 @@ pub mod gpu;
 pub mod memory;
 pub mod mouse;
 pub mod network;
+pub mod pawnio;
 pub mod process;
 
 pub use cpu::{
-    aggregate_core_metrics, apply_turbo_calibration, calibrate_turbo_clock_mhz,
-    compute_cpu_usage_deltas, kelvin_to_celsius, parse_pe_topology, read_cpu_model_name,
-    select_cpu_power_w, select_max_valid_temp, tenths_kelvin_to_celsius, CpuCollector,
-    CpuTimeSample, CpuTopology, PhysicalCoreInfo,
+    aggregate_core_metrics, apply_per_core_perf_clocks, apply_turbo_calibration,
+    calibrate_turbo_clock_mhz, clamp_processor_utility_pct, compute_cpu_usage_deltas,
+    kelvin_to_celsius, parse_pe_topology, parse_processor_instance_name, read_cpu_model_name,
+    select_cpu_power_w, select_cpu_temp_source, select_max_valid_temp, tenths_kelvin_to_celsius,
+    CpuCollector, CpuTimeSample, CpuTopology, PhysicalCoreInfo, ProcInstance,
 };
 pub use diagnostics::{SelfDiagnosticsCollector, DIAG_HISTORY_CAP};
 pub use disk::{DiskCollector, DiskIoSample};
-pub use engine::{MetricSource, SensorEngine, SensorEngineConfig};
+pub use engine::{
+    timer_wait_mode, MetricSource, SensorEngine, SensorEngineConfig, TimerWaitMode,
+};
 pub use gpu::{
     build_gpu_metrics_from_raw, detect_gpu_vendor, filter_real_gpus, filter_real_gpus_with_limit,
     is_virtual_gpu, GpuCollector, GpuProvider, NvapiProvider, NvmlProvider, RawGpuAdapter,
@@ -26,11 +30,23 @@ pub use mouse::MouseRateTracker;
 pub use network::{
     compute_net_rates, is_virtual_or_ignored_interface, NetworkCollector, RawNetCounters,
 };
+pub use pawnio::{
+    amd_k10temp_offset, candidate_module_paths, classify_probe_result, compute_rapl_power_w,
+    decode_amd_energy_unit_j, decode_amd_tctl_c, decode_intel_energy_unit_j, decode_intel_temp_c,
+    decode_intel_tjmax, decode_version, encode_execute, find_module_path, sha256_hex,
+    verify_module_sha256, GlobalMutexGuard, PawnBackoff, PawnCpuReader, PawnCpuReading,
+    PawnError, PawnModule, PawnVersion, ThreadAffinityGuard, AMD_F17_MODULE, AMD_F17_SHA256,
+    AMD_PCI_MUTEX_NAME, INTEL_MSR_MODULE, INTEL_MSR_SHA256, IOCTL_PIO_EXECUTE_FN,
+    IOCTL_PIO_LOAD_BINARY, IOCTL_PIO_VERSION, MSR_AMD_CORE_ENERGY_STAT, MSR_AMD_PKG_ENERGY_STAT,
+    MSR_AMD_PWR_UNIT, MSR_IA32_PACKAGE_THERM_STATUS, MSR_IA32_TEMPERATURE_TARGET,
+    MSR_IA32_THERM_STATUS, MSR_PKG_ENERGY_STATUS, MSR_PP0_ENERGY_STATUS, MSR_RAPL_POWER_UNIT,
+    PAWNIO_MIN_VERSION, SMN_AMD_THM_TCON_CUR_TMP,
+};
 pub use process::ProcessScanner;
 pub use wg_core::model::{
     ActiveSessionInfo, CpuMetrics, DiagPoint, DiskMetrics, EtwStatus, FpsMetrics, GpuMetrics,
-    GpuVendor, MemoryMetrics, MetricsSnapshot, NetworkMetrics, PowerMode, ProcessEntry,
-    SelfDiagnostics,
+    GpuVendor, MemoryMetrics, MetricsSnapshot, NetworkMetrics, PawnIoStatus, PowerMode,
+    ProcessEntry, SelfDiagnostics, WeatherInfo,
 };
 
 #[cfg(test)]
@@ -240,11 +256,13 @@ mod tests {
 
         println!("CPU model: {}", snap.cpu.model_name);
         println!(
-            "CPU cores: P={} E={} logical={} total_usage={:.1}% p_usage={:?} e_usage={:?} avg_mhz={:.0} p_mhz={:?} e_mhz={:?}",
+            "CPU cores: P={} E={} logical={} total_usage={:.1}% ({}) time_usage={:?} p_usage={:?} e_usage={:?} avg_mhz={:.0} p_mhz={:?} e_mhz={:?}",
             snap.cpu.p_core_count,
             snap.cpu.e_core_count,
             snap.cpu.per_core_usage_pct.len(),
             snap.cpu.total_usage_pct,
+            snap.cpu.usage_source,
+            snap.cpu.time_usage_pct,
             snap.cpu.p_core_usage_pct,
             snap.cpu.e_core_usage_pct,
             snap.cpu.avg_clock_mhz,
@@ -252,8 +270,13 @@ mod tests {
             snap.cpu.e_core_clock_mhz
         );
         println!(
-            "CPU temp: {:?} ({}) power_w: {:?}",
-            snap.cpu.temp_c, snap.cpu.temp_source, snap.cpu.power_w
+            "CPU temp: {:?} ({}) power_w: {:?} ({}) pp0: {:?} pawnio: {:?}",
+            snap.cpu.temp_c,
+            snap.cpu.temp_source,
+            snap.cpu.power_w,
+            snap.cpu.power_source,
+            snap.cpu.power_pp0_w,
+            snap.cpu.pawnio_status
         );
         for g in &snap.gpus {
             println!(
@@ -316,35 +339,375 @@ mod tests {
         assert_eq!(snap.cpu.p_core_count, 6);
         assert_eq!(snap.cpu.e_core_count, 8);
         assert_eq!(snap.cpu.per_core_usage_pct.len(), 20);
+        assert_eq!(snap.cpu.usage_source, "PDH Utility");
+        assert!(snap.cpu.time_usage_pct.is_some());
         let rtx_count = snap.gpus.iter().filter(|g| g.name.contains("3060")).count();
         assert_eq!(
             rtx_count, 1,
             "expected exactly 1 deduplicated RTX 3060 Laptop entry, got: {:?}",
             snap.gpus
         );
-        // Verify NVML-first avoided eagerly loading nvapi64.dll or dxgi.dll in this process.
-        let mut collector = GpuCollector::new(wg_core::config::GameDetectionConfig::default(), true);
+        // Verify NVML + lightweight nvapi64 hotspot path avoids loading D3D/DXGI/UMD stacks.
+        let mut collector = GpuCollector::new_with_sensor_config(
+            wg_core::config::GameDetectionConfig::default(),
+            true,
+            wg_core::config::SensorConfig {
+                gpu_hotspot_nvapi: true,
+                prefer_instant_gpu_power: true,
+                ..Default::default()
+            },
+        );
         let direct = collector.sample();
         assert!(!direct.is_empty());
-        assert_eq!(collector.loaded_providers(), vec!["NVML"]);
         assert_eq!(direct[0].backend, "NVML");
+        println!(
+            "GPU v2 sample: providers={:?} power_w={:?} instant={:?} avg={:?} limit={:?} temp={:?} hotspot={:?}",
+            collector.loaded_providers(),
+            direct[0].power_w,
+            direct[0].power_instant_w,
+            direct[0].power_avg_w,
+            direct[0].power_limit_w,
+            direct[0].temp_c,
+            direct[0].hotspot_temp_c
+        );
+        assert_d3d_modules_not_loaded();
+    }
+
+    fn assert_d3d_modules_not_loaded() {
         if let Ok(kernel32) = unsafe { libloading::Library::new("kernel32.dll") } {
             type GetModuleHandleAFn = unsafe extern "system" fn(*const std::ffi::c_char) -> usize;
             if let Ok(get_mod) = unsafe { kernel32.get::<GetModuleHandleAFn>(b"GetModuleHandleA\0") }
             {
-                let nvapi_mod = unsafe { get_mod(c"nvapi64.dll".as_ptr()) };
                 let d3d11_mod = unsafe { get_mod(c"d3d11.dll".as_ptr()) };
+                let dxgi_mod = unsafe { get_mod(c"dxgi.dll".as_ptr()) };
                 let nvwgf2_mod = unsafe { get_mod(c"nvwgf2umx.dll".as_ptr()) };
                 let nvgpucomp_mod = unsafe { get_mod(c"nvgpucomp64.dll".as_ptr()) };
-                let dxgi_mod = unsafe { get_mod(c"dxgi.dll".as_ptr()) };
                 println!(
-                    "Module check: nvapi64={nvapi_mod:#x}, d3d11={d3d11_mod:#x}, nvwgf2umx={nvwgf2_mod:#x}, nvgpucomp64={nvgpucomp_mod:#x}, dxgi={dxgi_mod:#x}"
+                    "Module check: d3d11={d3d11_mod:#x}, dxgi={dxgi_mod:#x}, nvwgf2umx={nvwgf2_mod:#x}, nvgpucomp64={nvgpucomp_mod:#x}"
                 );
-                assert_eq!(nvapi_mod, 0, "nvapi64.dll must not be loaded in NVML-first mode");
-                assert_eq!(d3d11_mod, 0, "d3d11.dll must not be loaded in NVML-first mode");
-                assert_eq!(nvwgf2_mod, 0, "nvwgf2umx.dll must not be loaded in NVML-first mode");
-                assert_eq!(nvgpucomp_mod, 0, "nvgpucomp64.dll must not be loaded in NVML-first mode");
+                assert_eq!(d3d11_mod, 0, "d3d11.dll must not be loaded");
+                assert_eq!(dxgi_mod, 0, "dxgi.dll must not be loaded");
+                assert_eq!(nvwgf2_mod, 0, "nvwgf2umx.dll must not be loaded");
+                assert_eq!(nvgpucomp_mod, 0, "nvgpucomp64.dll must not be loaded");
             }
         }
+    }
+
+    #[test]
+    fn nvml_plus_light_nvapi_does_not_load_d3d() {
+        let mut collector = GpuCollector::new_with_sensor_config(
+            wg_core::config::GameDetectionConfig::default(),
+            true,
+            wg_core::config::SensorConfig {
+                gpu_hotspot_nvapi: true,
+                prefer_instant_gpu_power: true,
+                ..Default::default()
+            },
+        );
+        let gpus = collector.sample();
+        assert!(!gpus.is_empty(), "expected at least one physical GPU");
+        assert_eq!(gpus[0].backend, "NVML");
+        assert_d3d_modules_not_loaded();
+    }
+
+    #[test]
+    fn pawnio_disabled_skips_probe_and_resets_on_reenable() {
+        let topo = parse_pe_topology(&[], 4);
+        let (reader, status) = PawnCpuReader::try_open_with_enabled(false, &topo, "Test CPU");
+        assert!(reader.is_none());
+        assert_eq!(
+            status,
+            PawnIoStatus::Unsupported("disabled by user".to_string())
+        );
+
+        let disabled_cfg = wg_core::config::SensorConfig {
+            enable_pawnio_msr: false,
+            debug_mode: true,
+            ..Default::default()
+        };
+        let mut cpu = CpuCollector::new_with_sensor_config(disabled_cfg.clone());
+        assert_eq!(
+            cpu.pawnio_status(),
+            &PawnIoStatus::Unsupported("disabled by user".to_string())
+        );
+        let snap = cpu.sample();
+        assert_eq!(
+            snap.pawnio_status,
+            PawnIoStatus::Unsupported("disabled by user".to_string())
+        );
+
+        // Hot-re-enable resets backoff status out of disabled.
+        let mut reenabled_cfg = disabled_cfg;
+        reenabled_cfg.enable_pawnio_msr = true;
+        cpu.apply_sensor_config(&reenabled_cfg);
+        assert_eq!(cpu.pawnio_status(), &PawnIoStatus::Unknown);
+    }
+
+    #[test]
+    fn disable_acpi_thermal_and_pawnio_yields_disabled_temp_source() {
+        assert_eq!(
+            select_cpu_temp_source(Some(68.0), Some(55.0), true, false),
+            (Some(68.0), "PawnIO DTS")
+        );
+        assert_eq!(
+            select_cpu_temp_source(None, Some(55.0), true, false),
+            (Some(55.0), "ACPI Thermal Zone (PDH)")
+        );
+        assert_eq!(
+            select_cpu_temp_source(None, Some(55.0), false, false),
+            (Some(55.0), "ACPI Thermal Zone (PDH)")
+        );
+        assert_eq!(
+            select_cpu_temp_source(None, Some(55.0), true, true),
+            (None, "unavailable (no sensor driver)")
+        );
+        assert_eq!(
+            select_cpu_temp_source(Some(68.0), Some(55.0), false, true),
+            (None, "disabled")
+        );
+
+        let cfg = wg_core::config::SensorConfig {
+            enable_pawnio_msr: false,
+            disable_acpi_thermal: true,
+            debug_mode: true,
+            ..Default::default()
+        };
+        let mut cpu = CpuCollector::new_with_sensor_config(cfg.clone());
+        let metrics = cpu.sample();
+        assert_eq!(metrics.temp_c, None);
+        assert_eq!(metrics.temp_source, "disabled");
+
+        // Toggle ACPI thermal back on via hot update.
+        let mut restored = cfg;
+        restored.disable_acpi_thermal = false;
+        cpu.apply_sensor_config(&restored);
+        assert!(!cpu.sensor_config().disable_acpi_thermal);
+    }
+
+    #[test]
+    fn disk_collector_respects_disable_drive_scan_and_safe_storage_mode() {
+        let cfg = wg_core::config::SensorConfig {
+            disable_drive_scan: true,
+            safe_storage_mode: true,
+            debug_mode: true,
+            ..Default::default()
+        };
+        let mut disk = DiskCollector::new_with_sensor_config(Duration::from_secs(15), true, cfg);
+        assert_eq!(disk.min_interval(PowerMode::DesktopVisible), None);
+        assert_eq!(disk.min_interval(PowerMode::InGameOverlay), None);
+        assert_eq!(disk.min_interval(PowerMode::TrayIdle), None);
+        assert!(disk.sample(Instant::now()).is_empty());
+
+        let mut snap = MetricsSnapshot {
+            disks: vec![DiskMetrics {
+                name: "stale".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        disk.refresh(Instant::now(), PowerMode::DesktopVisible, &mut snap);
+        assert!(snap.disks.is_empty(), "stale disks must be cleared");
+
+        // Re-enable scan and verify min_interval & safe_storage_mode update.
+        let enabled_cfg = wg_core::config::SensorConfig {
+            disable_drive_scan: false,
+            safe_storage_mode: false,
+            debug_mode: true,
+            ..Default::default()
+        };
+        disk.apply_sensor_config(&enabled_cfg);
+        assert_eq!(
+            disk.min_interval(PowerMode::DesktopVisible),
+            Some(Duration::from_secs(15))
+        );
+        assert!(!disk.sensor_config().safe_storage_mode);
+
+        // Hot-disable again to ensure no handle lingers.
+        let re_disabled = wg_core::config::SensorConfig {
+            disable_drive_scan: true,
+            safe_storage_mode: true,
+            ..Default::default()
+        };
+        disk.apply_sensor_config(&re_disabled);
+        assert_eq!(disk.min_interval(PowerMode::DesktopVisible), None);
+        assert!(disk.sensor_config().safe_storage_mode);
+    }
+
+    #[test]
+    fn gpu_collector_respects_effective_ext_sensors_and_power_pref() {
+        let cfg_disabled_ext = wg_core::config::SensorConfig {
+            disable_gpu_ext_sensors: true,
+            gpu_hotspot_nvapi: true,
+            prefer_instant_gpu_power: false,
+            debug_mode: true,
+            ..Default::default()
+        };
+        assert!(!cfg_disabled_ext.effective_gpu_ext_sensors_enabled());
+        let mut collector = GpuCollector::new_with_sensor_config(
+            wg_core::config::GameDetectionConfig::default(),
+            true,
+            cfg_disabled_ext.clone(),
+        );
+        let gpus = collector.sample();
+        assert!(
+            !collector.loaded_providers().contains(&"NVAPI"),
+            "NVAPI must not load when disable_gpu_ext_sensors=true"
+        );
+        if let Some(g) = gpus.first() {
+            assert_eq!(g.hotspot_temp_c, None);
+            assert_eq!(g.power_w, g.power_avg_w.or(g.power_instant_w));
+        }
+
+        let cfg_legacy_off = wg_core::config::SensorConfig {
+            disable_gpu_ext_sensors: false,
+            gpu_hotspot_nvapi: false,
+            prefer_instant_gpu_power: true,
+            ..Default::default()
+        };
+        assert!(!cfg_legacy_off.effective_gpu_ext_sensors_enabled());
+        collector.apply_sensor_config(&cfg_legacy_off);
+        let _ = collector.sample();
+        assert!(!collector.loaded_providers().contains(&"NVAPI"));
+        assert!(collector.sensor_config().prefer_instant_gpu_power);
+
+        assert_d3d_modules_not_loaded();
+    }
+
+    #[test]
+    fn audio_compat_timer_mode_and_hot_update_without_restart() {
+        assert_eq!(
+            timer_wait_mode(&wg_core::config::SensorConfig::default()),
+            TimerWaitMode::HighResolution
+        );
+        let mut audio_cfg = wg_core::config::SensorConfig::default();
+        audio_cfg.apply_audio_compat_preset();
+        assert_eq!(timer_wait_mode(&audio_cfg), TimerWaitMode::AudioCompatStandard);
+
+        struct SpySource {
+            hits: Arc<AtomicUsize>,
+            last_sensor_cfg: Arc<std::sync::Mutex<Option<wg_core::config::SensorConfig>>>,
+            last_intervals: Arc<std::sync::Mutex<Option<(Duration, bool)>>>,
+        }
+        impl MetricSource for SpySource {
+            fn name(&self) -> &'static str {
+                "spy"
+            }
+            fn min_interval(&self, _mode: PowerMode) -> Option<Duration> {
+                Some(Duration::ZERO)
+            }
+            fn refresh(&mut self, _now: Instant, _mode: PowerMode, _snap: &mut MetricsSnapshot) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            fn update_sensor_config(&mut self, cfg: &wg_core::config::SensorConfig) {
+                if let Ok(mut g) = self.last_sensor_cfg.lock() {
+                    *g = Some(cfg.clone());
+                }
+            }
+            fn update_intervals(&mut self, slow_interval: Duration, idle_sleep_enabled: bool) {
+                if let Ok(mut g) = self.last_intervals.lock() {
+                    *g = Some((slow_interval, idle_sleep_enabled));
+                }
+            }
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let last_sensor_cfg = Arc::new(std::sync::Mutex::new(None));
+        let last_intervals = Arc::new(std::sync::Mutex::new(None));
+
+        let initial_cfg = SensorEngineConfig {
+            sample_interval: Duration::from_secs(60),
+            slow_sensor_interval: Duration::from_secs(30),
+            idle_sleep_enabled: true,
+            sensors: wg_core::config::SensorConfig {
+                audio_compat_timer_mode: true,
+                debug_mode: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut engine = SensorEngine::with_sources(
+            initial_cfg,
+            vec![Box::new(SpySource {
+                hits: Arc::clone(&hits),
+                last_sensor_cfg: Arc::clone(&last_sensor_cfg),
+                last_intervals: Arc::clone(&last_intervals),
+            })],
+        );
+
+        // Seed stale disk entry and verify hot-enabling disable_drive_scan clears it immediately.
+        engine.snapshot().rcu(|cur| {
+            let mut next = (**cur).clone();
+            next.disks.push(DiskMetrics {
+                name: "old-disk".into(),
+                ..Default::default()
+            });
+            next
+        });
+
+        engine.start().expect("start audio-compat engine");
+        let wait_start = Instant::now();
+        while hits.load(Ordering::Relaxed) < 1 && wait_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "initial poll should run once");
+
+        // Hot-update while sleeping for 60s: must wake immediately without restart.
+        let mut updated_sensors = wg_core::config::SensorConfig::default();
+        updated_sensors.apply_audio_compat_preset();
+        updated_sensors.debug_mode = true;
+        updated_sensors.enable_pawnio_msr = false;
+        let updated_cfg = SensorEngineConfig {
+            sample_interval: Duration::from_secs(60),
+            slow_sensor_interval: Duration::from_secs(7),
+            idle_sleep_enabled: false,
+            sensors: updated_sensors.clone(),
+            ..Default::default()
+        };
+        engine.update_config(updated_cfg);
+
+        let wake_start = Instant::now();
+        while hits.load(Ordering::Relaxed) < 2 && wake_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            hits.load(Ordering::Relaxed) >= 2,
+            "update_config must wake scheduler immediately without waiting 60s"
+        );
+        assert!(
+            engine.latest().disks.is_empty(),
+            "disable_drive_scan=true must clear disks on update_config"
+        );
+        assert_eq!(
+            last_sensor_cfg.lock().expect("lock").as_ref(),
+            Some(&updated_sensors)
+        );
+        assert_eq!(
+            *last_intervals.lock().expect("lock"),
+            Some((Duration::from_secs(7), false))
+        );
+
+        // Hot-switch back to high-resolution timer mode without restart.
+        let mut hres_cfg = (*engine.config()).clone();
+        hres_cfg.sensors.audio_compat_timer_mode = false;
+        engine.update_config(hres_cfg);
+        assert_eq!(
+            timer_wait_mode(&engine.config().sensors),
+            TimerWaitMode::HighResolution
+        );
+
+        // Weather update merges cleanly and persists across polls.
+        let weather = WeatherInfo {
+            city: "Chengdu".into(),
+            temp_c: 22.5,
+            condition: "Clear".into(),
+            updated_unix_ms: 1_700_000_000_000,
+        };
+        engine.update_weather(Some(weather.clone()));
+        let polled = engine.poll_once_sync();
+        assert_eq!(polled.weather, Some(weather));
+        engine.update_weather(None);
+        assert_eq!(engine.latest().weather, None);
+
+        engine.stop();
     }
 }

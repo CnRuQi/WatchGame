@@ -1,10 +1,10 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Instant};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -13,10 +13,7 @@ use tracing::{debug, error, warn};
 use wg_core::config::OverlayConfig;
 use wg_core::model::MetricsSnapshot;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{
-    BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY,
@@ -28,22 +25,30 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UnregisterClassW, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_OWNER, HTCAPTION,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WM_NCDESTROY, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, CHILDID_SELF,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWLP_USERDATA, HTCAPTION, HWND_TOPMOST,
+    MA_NOACTIVATE, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_HOTKEY, WM_INPUT,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_NCDESTROY, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::foreground::{
+    classify_foreground, monitor_dpi_for_hwnd, monitor_rect_for_name, monitor_work_rect_for_hwnd,
+    window_frame_rect, ForegroundKind,
+};
 use crate::hotkey::HotKeyRegistration;
-use crate::layout::{compute_offsets_from_origin, compute_overlay_origin, RectI};
+use crate::layout::{
+    compute_offsets_from_origin, compute_overlay_origin, keep_snapped_rect, snap_rect_to_bounds,
+    Edges, RectI, EDGE_SNAP_DISTANCE_PX, MAX_OVERLAY_OFFSET,
+};
 use crate::renderer::OverlayRenderer;
 
 static CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -53,9 +58,13 @@ const WM_APP_TRACK: u32 = WM_APP + 102;
 const TIMER_REFRESH_ID: usize = 1;
 const REFRESH_INTERVAL_MS: u32 = 250;
 
+const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
+
 const HOTKEY_TOGGLE_VISIBLE_ID: i32 = 1;
 const HOTKEY_TOGGLE_LOCK_ID: i32 = 2;
 const HOTKEY_RESET_LOWS_ID: i32 = 3;
+const HOTKEY_CYCLE_PRESET_ID: i32 = 4;
 
 thread_local! {
     static HOOK_OVERLAY_HWND: Cell<isize> = const { Cell::new(0) };
@@ -73,6 +82,8 @@ pub enum OverlayError {
     Direct2D(String),
     #[error("DirectWrite error: {0}")]
     DirectWrite(String),
+    #[error("PNG export error: {0}")]
+    Png(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +91,7 @@ pub enum OverlayEvent {
     ToggleVisible,
     ToggleLock,
     ResetLows,
+    CyclePreset,
     PositionDragged { offset_x: i32, offset_y: i32 },
     MouseActivity { timestamp_ns: u64 },
 }
@@ -90,8 +102,20 @@ pub struct OverlayOptions {
     pub enable_mouse_raw_input: bool,
 }
 
+/// Determine whether the overlay should be shown for the current foreground window.
+#[inline]
+pub fn should_show_for_foreground(
+    target_pid: u32,
+    fg_pid: u32,
+    fg_is_overlay: bool,
+    locked: bool,
+    dragging: bool,
+) -> bool {
+    target_pid != 0 && (fg_pid == target_pid || (!locked && (fg_is_overlay || dragging)))
+}
+
 enum OverlayCommand {
-    UpdateConfig(OverlayConfig),
+    UpdateConfig(Box<OverlayConfig>),
     SetVisible(bool),
     SetPreview(bool),
     SetLocked(bool),
@@ -196,10 +220,12 @@ impl WinEventHooks {
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
         let mut hooks = Vec::with_capacity(ranges.len());
         for (min_ev, max_ev) in ranges {
-            let hook = unsafe { SetWinEventHook(min_ev, max_ev, None, Some(win_event_proc), 0, 0, flags) };
+            let hook =
+                unsafe { SetWinEventHook(min_ev, max_ev, None, Some(win_event_proc), 0, 0, flags) };
             if !hook.is_invalid() {
                 hooks.push(hook);
             } else {
@@ -239,8 +265,8 @@ impl RawInputGuard {
         }
         let device = if enable {
             RAWINPUTDEVICE {
-                usUsagePage: 0x01, // Generic Desktop Controls
-                usUsage: 0x02,     // Mouse
+                usUsagePage: 0x01,
+                usUsage: 0x02,
                 dwFlags: RIDEV_INPUTSINK,
                 hwndTarget: self.hwnd,
             }
@@ -271,9 +297,11 @@ struct HotKeySet {
     toggle_visible: Option<HotKeyRegistration>,
     toggle_lock: Option<HotKeyRegistration>,
     reset_lows: Option<HotKeyRegistration>,
+    cycle_preset: Option<HotKeyRegistration>,
     bound_toggle: String,
     bound_lock: String,
     bound_reset: String,
+    bound_cycle_preset: String,
 }
 
 impl HotKeySet {
@@ -282,9 +310,11 @@ impl HotKeySet {
             toggle_visible: None,
             toggle_lock: None,
             reset_lows: None,
+            cycle_preset: None,
             bound_toggle: String::new(),
             bound_lock: String::new(),
             bound_reset: String::new(),
+            bound_cycle_preset: String::new(),
         }
     }
 
@@ -293,24 +323,44 @@ impl HotKeySet {
             self.toggle_visible = None;
             self.bound_toggle = cfg.hotkey_toggle.clone();
             if !cfg.hotkey_toggle.trim().is_empty() {
-                self.toggle_visible =
-                    HotKeyRegistration::try_register(hwnd, HOTKEY_TOGGLE_VISIBLE_ID, &cfg.hotkey_toggle);
+                self.toggle_visible = HotKeyRegistration::try_register(
+                    hwnd,
+                    HOTKEY_TOGGLE_VISIBLE_ID,
+                    &cfg.hotkey_toggle,
+                );
             }
         }
         if self.bound_lock != cfg.hotkey_toggle_lock {
             self.toggle_lock = None;
             self.bound_lock = cfg.hotkey_toggle_lock.clone();
             if !cfg.hotkey_toggle_lock.trim().is_empty() {
-                self.toggle_lock =
-                    HotKeyRegistration::try_register(hwnd, HOTKEY_TOGGLE_LOCK_ID, &cfg.hotkey_toggle_lock);
+                self.toggle_lock = HotKeyRegistration::try_register(
+                    hwnd,
+                    HOTKEY_TOGGLE_LOCK_ID,
+                    &cfg.hotkey_toggle_lock,
+                );
             }
         }
         if self.bound_reset != cfg.hotkey_reset_lows {
             self.reset_lows = None;
             self.bound_reset = cfg.hotkey_reset_lows.clone();
             if !cfg.hotkey_reset_lows.trim().is_empty() {
-                self.reset_lows =
-                    HotKeyRegistration::try_register(hwnd, HOTKEY_RESET_LOWS_ID, &cfg.hotkey_reset_lows);
+                self.reset_lows = HotKeyRegistration::try_register(
+                    hwnd,
+                    HOTKEY_RESET_LOWS_ID,
+                    &cfg.hotkey_reset_lows,
+                );
+            }
+        }
+        if self.bound_cycle_preset != cfg.hotkey_cycle_preset {
+            self.cycle_preset = None;
+            self.bound_cycle_preset = cfg.hotkey_cycle_preset.clone();
+            if !cfg.hotkey_cycle_preset.trim().is_empty() {
+                self.cycle_preset = HotKeyRegistration::try_register(
+                    hwnd,
+                    HOTKEY_CYCLE_PRESET_ID,
+                    &cfg.hotkey_cycle_preset,
+                );
             }
         }
     }
@@ -319,6 +369,7 @@ impl HotKeySet {
         self.toggle_visible = None;
         self.toggle_lock = None;
         self.reset_lows = None;
+        self.cycle_preset = None;
     }
 }
 
@@ -333,6 +384,8 @@ struct WindowState {
     visible: bool,
     timer_active: bool,
     dragging: bool,
+    snapped_edges: Edges,
+    last_dpi: u32,
     last_size: (i32, i32),
     last_bounds: RectI,
     last_origin: (i32, i32),
@@ -394,22 +447,38 @@ impl WindowState {
         }
     }
 
-    fn resolve_target_bounds(&self, self_hwnd: HWND) -> Option<RectI> {
+    fn resolve_target_bounds_and_dpi(&self, self_hwnd: HWND) -> Option<(RectI, u32)> {
         if self.config.preview_mode {
-            return Some(primary_work_area(self_hwnd));
+            // Preview mode is strictly opt-in from caller and targets monitor_name work area.
+            if let Some(name) = self.config.monitor_name.as_deref() {
+                if let Some((bounds, _, dpi)) = monitor_rect_for_name(name, true) {
+                    return Some((bounds, dpi));
+                }
+            }
+            let bounds = monitor_work_rect_for_hwnd(self_hwnd)
+                .unwrap_or_else(|| primary_work_area(self_hwnd));
+            let dpi = monitor_dpi_for_hwnd(self_hwnd);
+            return Some((bounds, dpi));
         }
+
         let pid = self.target_pid?;
-        let target_hwnd = find_main_window_for_pid(pid, self_hwnd)?;
-        if unsafe { IsIconic(target_hwnd) }.as_bool()
-            || !unsafe { IsWindowVisible(target_hwnd) }.as_bool()
-        {
-            return None;
+        if self.dragging && !self.config.locked && self.last_bounds.width() >= 64 {
+            return Some((self.last_bounds, self.last_dpi.max(48)));
         }
-        let rect = get_window_frame_rect(target_hwnd)?;
-        if rect.width() < 64 || rect.height() < 64 {
-            return None;
+
+        match classify_foreground(self_hwnd, pid) {
+            ForegroundKind::TargetGame { hwnd, bounds, .. } => {
+                let target_hwnd = HWND(hwnd as *mut c_void);
+                let dpi = monitor_dpi_for_hwnd(target_hwnd);
+                Some((bounds, dpi))
+            }
+            ForegroundKind::SelfOverlay if !self.config.locked && self.last_bounds.width() >= 64 => {
+                Some((self.last_bounds, self.last_dpi.max(48)))
+            }
+            ForegroundKind::SelfOverlay
+            | ForegroundKind::DesktopOrShell
+            | ForegroundKind::OtherApp { .. } => None,
         }
-        Some(rect)
     }
 
     fn update_visibility_and_draw(&mut self, hwnd: HWND, force_redraw: bool) {
@@ -417,7 +486,7 @@ impl WindowState {
             self.hide(hwnd);
             return;
         }
-        let Some(bounds) = self.resolve_target_bounds(hwnd) else {
+        let Some((bounds, dpi)) = self.resolve_target_bounds_and_dpi(hwnd) else {
             self.hide(hwnd);
             return;
         };
@@ -438,15 +507,19 @@ impl WindowState {
         }
 
         let bounds_changed = bounds != self.last_bounds;
+        let dpi_changed = dpi != self.last_dpi;
         self.last_bounds = bounds;
+        self.last_dpi = dpi;
+        let dpi_scale = (dpi as f32 / 96.0).clamp(0.5, 4.0);
 
-        let need_render = force_redraw || !self.visible || created_renderer;
+        let need_render = force_redraw || !self.visible || created_renderer || dpi_changed;
+        let prev_size = self.last_size;
         if need_render {
             let snap = self.snapshot.load();
             let Some(renderer) = self.renderer.as_mut() else {
                 return;
             };
-            match renderer.render_snapshot(&self.config, &snap) {
+            match renderer.render_snapshot_scaled(&self.config, &snap, dpi_scale) {
                 Ok((w, h)) => {
                     self.last_size = (w as i32, h as i32);
                 }
@@ -458,13 +531,26 @@ impl WindowState {
         }
 
         if !self.dragging {
-            let origin = compute_overlay_origin(
-                bounds,
-                self.last_size,
-                self.config.anchor,
-                self.config.offset_x.round() as i32,
-                self.config.offset_y.round() as i32,
-            );
+            let origin = if self.snapped_edges.any() && !bounds_changed {
+                let current_rect = RectI::new(
+                    self.last_origin.0,
+                    self.last_origin.1,
+                    self.last_origin.0.saturating_add(prev_size.0),
+                    self.last_origin.1.saturating_add(prev_size.1),
+                );
+                let kept =
+                    keep_snapped_rect(self.last_size, current_rect, bounds, self.snapped_edges);
+                (kept.left, kept.top)
+            } else {
+                compute_overlay_origin(
+                    bounds,
+                    self.last_size,
+                    self.config.anchor,
+                    self.config.offset_x.round().max(0.0) as i32,
+                    self.config.offset_y.round().max(0.0) as i32,
+                )
+            };
+
             if need_render || bounds_changed || origin != self.last_origin {
                 self.last_origin = origin;
                 if let Some(renderer) = self.renderer.as_ref() {
@@ -490,7 +576,13 @@ impl WindowState {
             }
             self.visible = true;
             self.set_timer_active(hwnd, true);
-        } else if bounds_changed && !self.dragging {
+        } else if need_render || bounds_changed {
+            // Re-assert topmost while focused in game without stealing focus.
+            let z_flags = if self.config.preview_mode {
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
+            } else {
+                SWP_NOSIZE | SWP_NOACTIVATE
+            };
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -499,7 +591,7 @@ impl WindowState {
                     self.last_origin.1,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    z_flags,
                 );
             }
         }
@@ -522,40 +614,45 @@ impl WindowState {
             return;
         }
         self.dragging = false;
-        if let Some(rect) = get_window_frame_rect(hwnd) {
+        if let Some(rect) = window_frame_rect(hwnd) {
             let bounds = self.last_bounds;
-            let (ox, oy) = compute_offsets_from_origin(
+            let dpi_scale = (self.last_dpi.max(48) as f32 / 96.0).clamp(0.5, 4.0);
+            let snap_dist = (EDGE_SNAP_DISTANCE_PX * dpi_scale).round() as i32;
+            let (snapped, edges) = snap_rect_to_bounds(rect, bounds, snap_dist);
+            self.snapped_edges = edges;
+
+            let (ox_raw, oy_raw) = compute_offsets_from_origin(
                 bounds,
                 self.last_size,
                 self.config.anchor,
-                rect.left,
-                rect.top,
+                snapped.left,
+                snapped.top,
             );
+            let max_off = MAX_OVERLAY_OFFSET as i32;
+            let ox = ox_raw.clamp(0, max_off);
+            let oy = oy_raw.clamp(0, max_off);
             self.config.offset_x = ox as f32;
             self.config.offset_y = oy as f32;
-            let clamped = compute_overlay_origin(
-                bounds,
-                self.last_size,
-                self.config.anchor,
-                ox,
-                oy,
-            );
-            if clamped != (rect.left, rect.top) {
-                self.last_origin = clamped;
+
+            let final_origin = if edges.any() {
+                (snapped.left, snapped.top)
+            } else {
+                compute_overlay_origin(bounds, self.last_size, self.config.anchor, ox, oy)
+            };
+            if final_origin != (rect.left, rect.top) {
                 unsafe {
                     let _ = SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
-                        clamped.0,
-                        clamped.1,
+                        final_origin.0,
+                        final_origin.1,
                         0,
                         0,
                         SWP_NOSIZE | SWP_NOACTIVATE,
                     );
                 }
-            } else {
-                self.last_origin = (rect.left, rect.top);
             }
+            self.last_origin = final_origin;
             let _ = self.event_tx.try_send(OverlayEvent::PositionDragged {
                 offset_x: ox,
                 offset_y: oy,
@@ -569,6 +666,14 @@ impl WindowState {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 OverlayCommand::UpdateConfig(cfg) => {
+                    let cfg = *cfg;
+                    let placement_changed = cfg.anchor != self.config.anchor
+                        || (cfg.offset_x - self.config.offset_x).abs() > 0.01
+                        || (cfg.offset_y - self.config.offset_y).abs() > 0.01
+                        || cfg.monitor_name != self.config.monitor_name;
+                    if placement_changed {
+                        self.snapped_edges = Edges::default();
+                    }
                     self.config = cfg;
                     self.sync_lock_style(hwnd);
                     self.sync_capture_affinity(hwnd);
@@ -589,6 +694,9 @@ impl WindowState {
                     need_track = true;
                 }
                 OverlayCommand::SetTargetPid(pid) => {
+                    if self.target_pid != pid {
+                        self.snapped_edges = Edges::default();
+                    }
                     self.target_pid = pid;
                     HOOK_TARGET_PID.with(|c| c.set(pid.unwrap_or(0)));
                     need_redraw = true;
@@ -604,12 +712,9 @@ impl WindowState {
                     need_redraw = true;
                 }
                 OverlayCommand::Shutdown => {
-                    self.set_timer_active(hwnd, false);
+                    self.hide(hwnd);
                     self.hotkeys.clear();
                     self.raw_input.set_enabled(false);
-                    if self.renderer.take().is_some() {
-                        self.renderer_active.store(false, Ordering::Release);
-                    }
                     return true;
                 }
             }
@@ -657,7 +762,7 @@ impl WindowState {
 /// Thread-safe handle driving the dedicated Win32 layered overlay window thread.
 pub struct OverlayController {
     cmd_tx: Sender<OverlayCommand>,
-    hwnd_raw: Arc<std::sync::atomic::AtomicIsize>,
+    hwnd_raw: Arc<AtomicIsize>,
     running: Arc<AtomicBool>,
     renderer_active: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
@@ -680,7 +785,7 @@ impl OverlayController {
     ) -> Result<Self, OverlayError> {
         let (cmd_tx, cmd_rx) = unbounded::<OverlayCommand>();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<isize, OverlayError>>(1);
-        let hwnd_raw = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
         let running = Arc::new(AtomicBool::new(true));
         let renderer_active = Arc::new(AtomicBool::new(false));
         let init = ThreadInit {
@@ -734,13 +839,15 @@ impl OverlayController {
         if self.cmd_tx.send(cmd).is_ok() {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
             if raw != 0 {
-                let _ = unsafe { PostMessageW(HWND(raw as *mut c_void), WM_APP_CMD, WPARAM(0), LPARAM(0)) };
+                let _ = unsafe {
+                    PostMessageW(HWND(raw as *mut c_void), WM_APP_CMD, WPARAM(0), LPARAM(0))
+                };
             }
         }
     }
 
     pub fn update_config(&self, config: OverlayConfig) {
-        self.send(OverlayCommand::UpdateConfig(config));
+        self.send(OverlayCommand::UpdateConfig(Box::new(config)));
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -802,7 +909,7 @@ struct ThreadInit {
     event_tx: Sender<OverlayEvent>,
     cmd_rx: Receiver<OverlayCommand>,
     options: OverlayOptions,
-    hwnd_slot: Arc<std::sync::atomic::AtomicIsize>,
+    hwnd_slot: Arc<AtomicIsize>,
     renderer_active: Arc<AtomicBool>,
 }
 
@@ -836,7 +943,7 @@ fn run_overlay_thread(
         | if config.locked {
             WS_EX_TRANSPARENT
         } else {
-            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0)
+            WINDOW_EX_STYLE(0)
         };
 
     let title = to_wide_null("WatchGame Overlay");
@@ -877,6 +984,7 @@ fn run_overlay_thread(
     HOOK_TARGET_PID.with(|c| c.set(0));
     HOOK_TRACK_PENDING.with(|c| c.set(false));
 
+    let initial_dpi = monitor_dpi_for_hwnd(hwnd);
     let mut state = Box::new(WindowState {
         config,
         snapshot,
@@ -888,6 +996,8 @@ fn run_overlay_thread(
         visible: false,
         timer_active: false,
         dragging: false,
+        snapped_edges: Edges::default(),
+        last_dpi: initial_dpi,
         last_size: (1, 1),
         last_bounds: RectI::new(0, 0, 1, 1),
         last_origin: (0, 0),
@@ -903,16 +1013,11 @@ fn run_overlay_thread(
 
     let state_ptr = Box::into_raw(state);
     unsafe {
-        let _ = SetWindowLongPtrW(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-            state_ptr as isize,
-        );
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
     }
 
     let _win_event_hooks = WinEventHooks::install();
 
-    // Perform initial visibility/render check before signalling readiness.
     unsafe {
         (*state_ptr).update_visibility_and_draw(hwnd, true);
     }
@@ -930,7 +1035,6 @@ fn run_overlay_thread(
         }
     }
 
-    // Clear thread-local hook references before tearing down window and state.
     HOOK_OVERLAY_HWND.with(|c| c.set(0));
     HOOK_TARGET_PID.with(|c| c.set(0));
     HOOK_TRACK_PENDING.with(|c| c.set(false));
@@ -940,11 +1044,7 @@ fn run_overlay_thread(
         (*state_ptr).hide(hwnd);
         (*state_ptr).hotkeys.clear();
         (*state_ptr).raw_input.set_enabled(false);
-        let _ = SetWindowLongPtrW(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-            0,
-        );
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
     hwnd_guard.destroy_now();
     // SAFETY: `GWLP_USERDATA` is cleared and window destroyed; we have exclusive ownership.
@@ -963,10 +1063,7 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state_ptr = GetWindowLongPtrW(
-        hwnd,
-        windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-    ) as *mut WindowState;
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
 
     if !state_ptr.is_null() {
         let state = &mut *state_ptr;
@@ -988,6 +1085,19 @@ unsafe extern "system" fn overlay_wnd_proc(
                     return LRESULT(0);
                 }
             }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                if new_dpi >= 48 && new_dpi != state.last_dpi {
+                    state.last_dpi = new_dpi;
+                    state.update_visibility_and_draw(hwnd, true);
+                }
+                return LRESULT(0);
+            }
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                state.snapped_edges = Edges::default();
+                state.update_visibility_and_draw(hwnd, true);
+                return LRESULT(0);
+            }
             WM_HOTKEY => {
                 match wparam.0 as i32 {
                     HOTKEY_TOGGLE_VISIBLE_ID => {
@@ -998,6 +1108,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                     HOTKEY_RESET_LOWS_ID => {
                         let _ = state.event_tx.try_send(OverlayEvent::ResetLows);
+                    }
+                    HOTKEY_CYCLE_PRESET_ID => {
+                        let _ = state.event_tx.try_send(OverlayEvent::CyclePreset);
                     }
                     _ => {}
                 }
@@ -1029,7 +1142,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                state.set_timer_active(hwnd, false);
+                state.hide(hwnd);
                 state.hotkeys.clear();
                 state.raw_input.set_enabled(false);
                 PostQuitMessage(0);
@@ -1094,94 +1207,6 @@ unsafe extern "system" fn win_event_proc(
             LPARAM(0),
         );
     }
-}
-
-struct EnumCtx {
-    target_pid: u32,
-    self_hwnd: HWND,
-    best_hwnd: HWND,
-    best_area: i64,
-}
-
-unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let ctx = &mut *(lparam.0 as *mut EnumCtx);
-    if hwnd == ctx.self_hwnd {
-        return BOOL(1);
-    }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid != ctx.target_pid {
-        return BOOL(1);
-    }
-    let visible = IsWindowVisible(hwnd).as_bool();
-    let iconic = IsIconic(hwnd).as_bool();
-    if !visible && !iconic {
-        return BOOL(1);
-    }
-    if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-        if !owner.0.is_null() {
-            return BOOL(1);
-        }
-    }
-    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-        return BOOL(1);
-    }
-
-    let area = if iconic {
-        1
-    } else if let Some(r) = get_window_frame_rect(hwnd) {
-        (r.width() as i64).saturating_mul(r.height() as i64)
-    } else {
-        0
-    };
-
-    if area > ctx.best_area {
-        ctx.best_area = area;
-        ctx.best_hwnd = hwnd;
-    }
-    BOOL(1)
-}
-
-fn find_main_window_for_pid(pid: u32, self_hwnd: HWND) -> Option<HWND> {
-    let mut ctx = EnumCtx {
-        target_pid: pid,
-        self_hwnd,
-        best_hwnd: HWND::default(),
-        best_area: -1,
-    };
-    let _ = unsafe { EnumWindows(Some(enum_windows_cb), LPARAM(&mut ctx as *mut _ as isize)) };
-    if ctx.best_hwnd.0.is_null() {
-        None
-    } else {
-        Some(ctx.best_hwnd)
-    }
-}
-
-fn get_window_frame_rect(hwnd: HWND) -> Option<RectI> {
-    let mut dwm_rect = RECT::default();
-    let hr = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut dwm_rect as *mut _ as *mut c_void,
-            size_of::<RECT>() as u32,
-        )
-    };
-    if hr.is_ok() && dwm_rect.right > dwm_rect.left && dwm_rect.bottom > dwm_rect.top {
-        return Some(RectI::new(
-            dwm_rect.left,
-            dwm_rect.top,
-            dwm_rect.right,
-            dwm_rect.bottom,
-        ));
-    }
-
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-        return Some(RectI::new(rect.left, rect.top, rect.right, rect.bottom));
-    }
-    None
 }
 
 fn primary_work_area(hwnd: HWND) -> RectI {

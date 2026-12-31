@@ -52,13 +52,61 @@ impl AnchorPosition {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_corner_radius() -> f32 {
+    8.0
+}
+
+fn default_hotkey_cycle_preset() -> String {
+    "Ctrl+Shift+P".to_string()
+}
+
+fn default_weather_refresh_mins() -> u32 {
+    30
+}
+
+fn default_heuristic_enter_debounce_ms() -> u64 {
+    3000
+}
+
+fn default_game_library_folders() -> Vec<String> {
+    vec![
+        r"\steamapps\common\",
+        r"\Epic Games\",
+        r"\GOG Galaxy\Games\",
+        r"\GOG Games\",
+        r"\XboxGames\",
+        r"\Ubisoft Game Launcher\games\",
+        r"\EA Games\",
+        r"\Origin Games\",
+        r"\Amazon Games\Library\",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum OverlayPreset {
     #[default]
     CompactBar,
-    VerticalCard,
-    MultiCoreDetailed,
     MinimalFps,
+    #[serde(alias = "VerticalCard")]
+    DetailedCard,
+    #[serde(alias = "MultiCoreDetailed")]
+    FullMonitor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TextEdgeStyle {
+    #[default]
+    Auto,
+    Shadow,
+    Outline4,
+    Outline8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +133,8 @@ pub struct HudItemConfig {
     pub disk_temp: bool,
     pub session_time: bool,
     pub mouse_hz: bool,
+    #[serde(default)]
+    pub weather: bool,
 }
 
 impl Default for HudItemConfig {
@@ -97,20 +147,21 @@ impl Default for HudItemConfig {
             frame_time_graph: true,
             cpu_usage: true,
             cpu_pe_cores: false,
-            cpu_clock: true,
+            cpu_clock: false,
             cpu_temp: true,
-            cpu_power: true,
+            cpu_power: false,
             gpu_usage: true,
             gpu_temp: true,
-            gpu_clock: true,
+            gpu_clock: false,
             gpu_power: true,
             gpu_fan: false,
-            vram: true,
+            vram: false,
             ram: true,
             network: false,
             disk_temp: false,
-            session_time: true,
+            session_time: false,
             mouse_hz: false,
+            weather: false,
         }
     }
 }
@@ -141,10 +192,10 @@ impl Default for ThresholdColors {
             color_good: [74, 222, 128, 255],
             color_warn: [250, 204, 21, 255],
             color_crit: [248, 113, 113, 255],
-            color_text: [241, 245, 249, 255],
-            color_muted: [148, 163, 184, 255],
+            color_text: [248, 250, 252, 255],
+            color_muted: [176, 189, 208, 255],
             color_accent: [56, 189, 248, 255],
-            bg_color: [15, 23, 42, 220],
+            bg_color: [11, 15, 23, 255],
         }
     }
 }
@@ -153,6 +204,7 @@ impl Default for ThresholdColors {
 #[serde(default)]
 pub struct OverlayConfig {
     pub enabled: bool,
+    #[serde(skip)]
     pub preview_mode: bool,
     pub locked: bool,
     pub preset: OverlayPreset,
@@ -161,10 +213,24 @@ pub struct OverlayConfig {
     pub offset_y: f32,
     pub scale: f32,
     pub bg_opacity: f32,
+    #[serde(default)]
+    pub bg_blur: bool,
+    #[serde(default)]
+    pub font_family: String,
+    #[serde(default)]
+    pub font_size_delta: f32,
+    #[serde(default)]
+    pub text_edge: TextEdgeStyle,
+    #[serde(default)]
+    pub monitor_name: Option<String>,
+    #[serde(default = "default_corner_radius")]
+    pub corner_radius_px: f32,
     pub exclude_from_capture: bool,
     pub hotkey_toggle: String,
     pub hotkey_toggle_lock: String,
     pub hotkey_reset_lows: String,
+    #[serde(default = "default_hotkey_cycle_preset")]
+    pub hotkey_cycle_preset: String,
     pub items: HudItemConfig,
     pub colors: ThresholdColors,
 }
@@ -180,11 +246,18 @@ impl Default for OverlayConfig {
             offset_x: 16.0,
             offset_y: 16.0,
             scale: 1.0,
-            bg_opacity: 0.78,
+            bg_opacity: 0.72,
+            bg_blur: false,
+            font_family: String::new(),
+            font_size_delta: 0.0,
+            text_edge: TextEdgeStyle::Auto,
+            monitor_name: None,
+            corner_radius_px: default_corner_radius(),
             exclude_from_capture: false,
             hotkey_toggle: "Ctrl+Shift+O".to_string(),
             hotkey_toggle_lock: "Ctrl+Shift+L".to_string(),
             hotkey_reset_lows: "Ctrl+Shift+R".to_string(),
+            hotkey_cycle_preset: default_hotkey_cycle_preset(),
             items: HudItemConfig::default(),
             colors: ThresholdColors::default(),
         }
@@ -213,6 +286,12 @@ pub struct GameDetectionConfig {
     pub blacklist_exes: Vec<String>,
     pub virtual_adapter_keywords: Vec<String>,
     pub allow_heuristic_dxgi_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub auto_detect_foreground_3d: bool,
+    #[serde(default = "default_game_library_folders")]
+    pub game_library_folders: Vec<String>,
+    #[serde(default = "default_heuristic_enter_debounce_ms")]
+    pub heuristic_enter_debounce_ms: u64,
 }
 
 impl Default for GameDetectionConfig {
@@ -289,16 +368,99 @@ impl Default for GameDetectionConfig {
             .collect(),
             custom_game_paths: Vec::new(),
             blacklist_exes: vec![
+                // Monitoring & overlay tools
                 "WatchGame.exe",
                 "GamePPLite.exe",
                 "scrshot.exe",
                 "DeepSeek Harness.exe",
-                "electron.exe",
-                "Code.exe",
-                "chrome.exe",
-                "msedge.exe",
+                "PresentMon.exe",
+                "CapFrameX.exe",
+                "RTSS.exe",
+                "MSIAfterburner.exe",
+                "HWiNFO64.exe",
+                "NVIDIA Overlay.exe",
+                "NVIDIA Share.exe",
+                "NVIDIA App.exe",
+                "AMDRSServ.exe",
+                "AMDRSSrcExt.exe",
+                "RadeonSoftware.exe",
+                "GameBar.exe",
+                "OverwolfBrowser.exe",
+                "obs64.exe",
+                "obs-browser-page.exe",
+                // Windows shell & system processes
                 "explorer.exe",
                 "dwm.exe",
+                "ApplicationFrameHost.exe",
+                "SearchHost.exe",
+                "ShellExperienceHost.exe",
+                "StartMenuExperienceHost.exe",
+                "TextInputHost.exe",
+                "SystemSettings.exe",
+                "Taskmgr.exe",
+                "RuntimeBroker.exe",
+                "svchost.exe",
+                "cmd.exe",
+                "conhost.exe",
+                "WindowsTerminal.exe",
+                "powershell.exe",
+                "pwsh.exe",
+                "rundll32.exe",
+                "tabtip.exe",
+                // Browsers, WebView2 & Electron
+                "chrome.exe",
+                "msedge.exe",
+                "msedgewebview2.exe",
+                "firefox.exe",
+                "brave.exe",
+                "opera.exe",
+                "vivaldi.exe",
+                "electron.exe",
+                "iexplore.exe",
+                // IDE, chat, office & media
+                "Code.exe",
+                "Code - Insiders.exe",
+                "devenv.exe",
+                "Discord.exe",
+                "DiscordCanary.exe",
+                "DiscordPTB.exe",
+                "Teams.exe",
+                "Slack.exe",
+                "Telegram.exe",
+                "Spotify.exe",
+                "vlc.exe",
+                "mpv.exe",
+                "PotPlayerMini64.exe",
+                "WeChat.exe",
+                "QQ.exe",
+                // Game platform launchers & web helpers
+                "steam.exe",
+                "steamwebhelper.exe",
+                "EpicGamesLauncher.exe",
+                "EpicWebHelper.exe",
+                "EpicOnlineServicesUIHelper.exe",
+                "Battle.net.exe",
+                "EADesktop.exe",
+                "EACefSubProcess.exe",
+                "EALauncher.exe",
+                "EALaunchHelper.exe",
+                "GalaxyClient.exe",
+                "GalaxyClient Helper.exe",
+                "UbisoftGameLauncher64.exe",
+                "UplayWebCore.exe",
+                "Origin.exe",
+                "XboxApp.exe",
+                "XboxPcApp.exe",
+                "LeagueClient.exe",
+                "LeagueClientUxRender.exe",
+                "REDlauncher.exe",
+                "REDprelauncher.exe",
+                "SocialClubHelper.exe",
+                "HYP.exe",
+                // Remote streaming & virtual display clients
+                "parsecd.exe",
+                "AnyDesk.exe",
+                "GameViewer.exe",
             ]
             .into_iter()
             .map(String::from)
@@ -315,6 +477,9 @@ impl Default for GameDetectionConfig {
             .map(String::from)
             .collect(),
             allow_heuristic_dxgi_fullscreen: false,
+            auto_detect_foreground_3d: true,
+            game_library_folders: default_game_library_folders(),
+            heuristic_enter_debounce_ms: default_heuristic_enter_debounce_ms(),
         }
     }
 }
@@ -387,6 +552,119 @@ impl GameDetectionConfig {
             !kw_trimmed.is_empty() && lower.contains(&kw_trimmed.to_ascii_lowercase())
         })
     }
+
+    /// Check whether an executable path resides under a configured game library folder,
+    /// explicitly excluding Epic Launcher and WindowsApps.
+    pub fn is_game_library_path(&self, exe_path: &str) -> bool {
+        let norm = normalize_win_path(exe_path);
+        if norm.is_empty()
+            || norm.contains(r"\epic games\launcher\")
+            || norm.contains(r"\windowsapps\")
+        {
+            return false;
+        }
+        self.game_library_folders.iter().any(|folder| {
+            let norm_folder = folder.trim().replace('/', "\\").to_ascii_lowercase();
+            !norm_folder.is_empty() && norm.contains(&norm_folder)
+        })
+    }
+    /// Check whether an executable name (or path) is a generic JVM host (`javaw.exe` / `java.exe`).
+    pub fn is_generic_jvm_exe(exe_name: &str) -> bool {
+        let base = extract_exe_basename(exe_name);
+        base.eq_ignore_ascii_case("javaw.exe") || base.eq_ignore_ascii_case("java.exe")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SensorConfig {
+    #[serde(default)]
+    pub debug_mode: bool,
+    #[serde(default = "default_true")]
+    pub enable_pawnio_msr: bool,
+    #[serde(default)]
+    pub disable_drive_scan: bool,
+    #[serde(default = "default_true")]
+    pub safe_storage_mode: bool,
+    #[serde(default)]
+    pub disable_gpu_ext_sensors: bool,
+    #[serde(default = "default_true")]
+    pub gpu_hotspot_nvapi: bool,
+    #[serde(default = "default_true")]
+    pub prefer_instant_gpu_power: bool,
+    #[serde(default)]
+    pub disable_acpi_thermal: bool,
+    #[serde(default)]
+    pub audio_compat_timer_mode: bool,
+}
+
+impl Default for SensorConfig {
+    fn default() -> Self {
+        Self {
+            debug_mode: false,
+            enable_pawnio_msr: true,
+            disable_drive_scan: false,
+            safe_storage_mode: true,
+            disable_gpu_ext_sensors: false,
+            gpu_hotspot_nvapi: true,
+            prefer_instant_gpu_power: true,
+            disable_acpi_thermal: false,
+            audio_compat_timer_mode: false,
+        }
+    }
+}
+
+impl SensorConfig {
+    /// Return whether extended GPU sensors (NVAPI hotspot, etc.) are effectively enabled,
+    /// respecting both the legacy `gpu_hotspot_nvapi` flag and `disable_gpu_ext_sensors`.
+    pub fn effective_gpu_ext_sensors_enabled(&self) -> bool {
+        self.gpu_hotspot_nvapi && !self.disable_gpu_ext_sensors
+    }
+
+    /// Apply the audio-compatibility safe preset to minimize timer and hardware probe jitter.
+    pub fn apply_audio_compat_preset(&mut self) {
+        self.audio_compat_timer_mode = true;
+        self.disable_drive_scan = true;
+        self.disable_acpi_thermal = true;
+        self.safe_storage_mode = true;
+        self.disable_gpu_ext_sensors = true;
+        self.gpu_hotspot_nvapi = false;
+    }
+
+    /// Reset all sensor options back to their default values.
+    pub fn reset_defaults(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReportConfig {
+    #[serde(default = "default_true")]
+    pub disable_auto_popup: bool,
+    #[serde(default)]
+    pub popup_report_after_game: bool,
+    #[serde(default)]
+    pub max_retained_sessions: u32,
+    #[serde(default)]
+    pub show_weather_location: bool,
+    #[serde(default)]
+    pub weather_city: String,
+    #[serde(default = "default_weather_refresh_mins")]
+    pub weather_refresh_mins: u32,
+}
+
+impl Default for ReportConfig {
+    fn default() -> Self {
+        Self {
+            disable_auto_popup: true,
+            popup_report_after_game: false,
+            max_retained_sessions: 0,
+            show_weather_location: false,
+            weather_city: String::new(),
+            weather_refresh_mins: default_weather_refresh_mins(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -432,6 +710,8 @@ pub struct GeneralConfig {
     pub slow_sensor_interval_secs: u64,
     pub idle_sleep_enabled: bool,
     pub autostart: bool,
+    #[serde(default)]
+    pub autostart_delay_secs: u32,
     pub record_process_snapshots: bool,
     pub db_path: Option<String>,
     pub theme_mode: ThemeMode,
@@ -444,6 +724,7 @@ impl Default for GeneralConfig {
             slow_sensor_interval_secs: 15,
             idle_sleep_enabled: true,
             autostart: false,
+            autostart_delay_secs: 0,
             record_process_snapshots: false,
             db_path: None,
             theme_mode: ThemeMode::Auto,
@@ -458,6 +739,10 @@ pub struct AppConfig {
     pub overlay: OverlayConfig,
     pub game_detection: GameDetectionConfig,
     pub update: UpdateConfig,
+    #[serde(default)]
+    pub sensors: SensorConfig,
+    #[serde(default)]
+    pub reports: ReportConfig,
 }
 
 /// Directory containing the currently running executable.
@@ -617,9 +902,51 @@ impl AppConfig {
         self.general.sample_interval_ms = self.general.sample_interval_ms.clamp(250, 10_000);
         self.general.slow_sensor_interval_secs =
             self.general.slow_sensor_interval_secs.clamp(5, 300);
-        self.overlay.scale = self.overlay.scale.clamp(0.5, 3.0);
-        self.overlay.bg_opacity = self.overlay.bg_opacity.clamp(0.0, 1.0);
+        self.general.autostart_delay_secs = self.general.autostart_delay_secs.clamp(0, 300);
+        self.overlay.scale = if self.overlay.scale.is_finite() {
+            self.overlay.scale.clamp(0.75, 2.0)
+        } else {
+            1.0
+        };
+        self.overlay.bg_opacity = if self.overlay.bg_opacity.is_finite() {
+            self.overlay.bg_opacity.clamp(0.0, 1.0)
+        } else {
+            0.72
+        };
+        self.overlay.font_family = self.overlay.font_family.trim().to_string();
+        self.overlay.font_size_delta = if self.overlay.font_size_delta.is_finite() {
+            self.overlay.font_size_delta.clamp(-3.0, 6.0)
+        } else {
+            0.0
+        };
+        self.overlay.offset_x = if self.overlay.offset_x.is_finite() {
+            self.overlay.offset_x.clamp(0.0, 600.0)
+        } else {
+            16.0
+        };
+        self.overlay.offset_y = if self.overlay.offset_y.is_finite() {
+            self.overlay.offset_y.clamp(0.0, 600.0)
+        } else {
+            16.0
+        };
+        self.overlay.corner_radius_px = if self.overlay.corner_radius_px.is_finite() {
+            self.overlay.corner_radius_px.clamp(0.0, 14.0)
+        } else {
+            default_corner_radius()
+        };
+        self.overlay.monitor_name = self
+            .overlay
+            .monitor_name
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.game_detection.heuristic_enter_debounce_ms = self
+            .game_detection
+            .heuristic_enter_debounce_ms
+            .clamp(1_000, 15_000);
         self.update.custom_proxy_url = self.update.custom_proxy_url.trim().to_string();
+        self.reports.weather_city = self.reports.weather_city.trim().to_string();
+        self.reports.weather_refresh_mins = self.reports.weather_refresh_mins.clamp(10, 180);
     }
 
     /// Load TOML configuration from `path`. Missing files yield `AppConfig::default()`.
@@ -702,6 +1029,16 @@ mod tests {
                     .iter()
                     .any(|b| b.eq_ignore_ascii_case(exe)),
                 "whitelist entry conflicts with blacklist: {exe}"
+            );
+        }
+
+        let mut seen_blacklist = HashSet::new();
+        for exe in &cfg.blacklist_exes {
+            assert!(!exe.trim().is_empty(), "blacklist entry must not be empty");
+            let key = exe.to_ascii_lowercase();
+            assert!(
+                seen_blacklist.insert(key),
+                "duplicate blacklist entry (case-insensitive): {exe}"
             );
         }
     }

@@ -19,8 +19,8 @@ pub fn load_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowUi,
+    OpenOverlaySettings,
     ToggleOverlayVisible,
-    ToggleOverlayPreview,
     ToggleOverlayLock,
     ToggleAutostart,
     ElevateRestart,
@@ -30,7 +30,6 @@ pub enum TrayAction {
 pub struct TrayController {
     tray_icon: TrayIcon,
     visible_item: CheckMenuItem,
-    preview_item: CheckMenuItem,
     lock_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     last_state: AtomicI32,
@@ -44,8 +43,8 @@ impl TrayController {
         on_action: impl Fn(TrayAction) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let show_item = MenuItem::new("打开主面板", true, None);
+        let overlay_cfg_item = MenuItem::new("打开浮窗配置", true, None);
         let visible_item = CheckMenuItem::new("显示/隐藏浮窗", true, overlay_cfg.enabled, None);
-        let preview_item = CheckMenuItem::new("桌面预览浮窗", true, overlay_cfg.preview_mode, None);
         let lock_item = CheckMenuItem::new("锁定拖动位置", true, overlay_cfg.locked, None);
         let autostart_item = CheckMenuItem::new("开机自启", true, autostart_enabled, None);
         let elevate_item = if !is_elevated {
@@ -56,8 +55,8 @@ impl TrayController {
         let quit_item = MenuItem::new("退出", true, None);
 
         let show_id = show_item.id().clone();
+        let overlay_cfg_id = overlay_cfg_item.id().clone();
         let visible_id = visible_item.id().clone();
-        let preview_id = preview_item.id().clone();
         let lock_id = lock_item.id().clone();
         let autostart_id = autostart_item.id().clone();
         let elevate_id = elevate_item.as_ref().map(|item| item.id().clone());
@@ -65,9 +64,9 @@ impl TrayController {
 
         let menu = Menu::new();
         let _ = menu.append(&show_item);
+        let _ = menu.append(&overlay_cfg_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&visible_item);
-        let _ = menu.append(&preview_item);
         let _ = menu.append(&lock_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         if let Some(ref item) = elevate_item {
@@ -118,10 +117,10 @@ impl TrayController {
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == show_id {
                 cb_menu(TrayAction::ShowUi);
+            } else if event.id == overlay_cfg_id {
+                cb_menu(TrayAction::OpenOverlaySettings);
             } else if event.id == visible_id {
                 cb_menu(TrayAction::ToggleOverlayVisible);
-            } else if event.id == preview_id {
-                cb_menu(TrayAction::ToggleOverlayPreview);
             } else if event.id == lock_id {
                 cb_menu(TrayAction::ToggleOverlayLock);
             } else if event.id == autostart_id {
@@ -136,7 +135,6 @@ impl TrayController {
         Ok(Self {
             tray_icon,
             visible_item,
-            preview_item,
             lock_item,
             autostart_item,
             last_state: AtomicI32::new(-1),
@@ -153,9 +151,6 @@ impl TrayController {
         if self.visible_item.is_checked() != overlay_cfg.enabled {
             self.visible_item.set_checked(overlay_cfg.enabled);
         }
-        if self.preview_item.is_checked() != overlay_cfg.preview_mode {
-            self.preview_item.set_checked(overlay_cfg.preview_mode);
-        }
         if self.lock_item.is_checked() != overlay_cfg.locked {
             self.lock_item.set_checked(overlay_cfg.locked);
         }
@@ -163,7 +158,9 @@ impl TrayController {
             self.autostart_item.set_checked(autostart_enabled);
         }
 
-        let code = (in_game as i32) | ((overlay_cfg.preview_mode as i32) << 1) | ((is_elevated as i32) << 2);
+        let code = (in_game as i32)
+            | ((overlay_cfg.preview_mode as i32) << 1)
+            | ((is_elevated as i32) << 2);
         if self.last_state.swap(code, Ordering::Relaxed) != code {
             let tip = match (in_game, overlay_cfg.preview_mode, is_elevated) {
                 (true, _, true) => "WatchGame - 监控游戏中 (管理员)",

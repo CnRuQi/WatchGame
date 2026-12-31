@@ -11,18 +11,19 @@ use arc_swap::ArcSwap;
 use chrono::Utc;
 use crossbeam_channel::unbounded;
 use tracing::{debug, info, warn};
-use wg_core::config::AppConfig;
+use wg_core::config::{AppConfig, OverlayPreset};
 use wg_core::handle::{
     is_current_process_elevated, open_process_query_limited, CancelSignal, HighResTimer,
-    JobObjectGuard,
+    JobObjectGuard, OwnedWinHandle,
 };
 use wg_core::ipc::{IpcRequest, IpcResponse};
 use wg_core::model::{
-    ActiveSessionInfo, EtwStatus, FpsMetrics, PowerMode, RenderApi, SessionEndReason,
+    ActiveSessionInfo, EtwStatus, FpsMetrics, PowerMode, PresentMode, RenderApi, SessionEndReason,
     SessionSampleRow, FRAME_TIME_HISTORY_CAP,
 };
 use wg_fps::{
-    current_qpc_ns, scan_for_game, EtwFpsEngine, FpsTracker, SessionEvent, SessionManager,
+    current_qpc_ns, query_foreground_presenting_pid, scan_for_foreground_heuristic, scan_for_game,
+    EtwFpsEngine, FpsTracker, HeuristicAutoDetectState, SessionEvent, SessionManager,
 };
 use wg_overlay::{OverlayController, OverlayEvent, OverlayOptions};
 use wg_sensors::{ProcessScanner, SensorEngine, SensorEngineConfig};
@@ -30,26 +31,34 @@ use wg_storage::StorageHandle;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenEventW, QueryFullProcessImageNameW, SetEvent, EVENT_MODIFY_STATE,
+    PROCESS_NAME_WIN32,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsIconic, PostMessageW,
-    RegisterClassW, SetForegroundWindow, ShowWindow, TranslateMessage, UnregisterClassW,
-    HWND_MESSAGE, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WNDCLASSW,
+    GetMessageW, IsIconic, PostMessageW, RegisterClassW, SetForegroundWindow, ShowWindow,
+    TranslateMessage, UnregisterClassW, HWND_MESSAGE, MSG, SW_SHOW, SW_SHOWNORMAL, WM_APP,
+    WM_CLOSE, WNDCLASSW,
 };
 
 use crate::autostart;
+use crate::cache_cleanup;
 use crate::ipc_server::IpcServer;
 use crate::tray::{TrayAction, TrayController};
+use crate::weather::WeatherController;
 
 #[path = "updater.rs"]
 pub(crate) mod updater;
 
 const WM_APP_QUIT: u32 = WM_APP + 201;
 const WM_APP_SYNC_TRAY: u32 = WM_APP + 202;
+pub(crate) const OPEN_OVERLAY_TAB_EVENT: &str = r"Local\WatchGame_OpenOverlayTab_v1";
+pub(crate) const OPEN_HISTORY_TAB_EVENT: &str = r"Local\WatchGame_OpenHistoryTab_v1";
 
-const GAME_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+const GAME_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+const ETW_HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 const PROCESS_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
 const UI_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const MOUSE_WINDOW_NS: u64 = 1_000_000_000;
@@ -58,14 +67,37 @@ const MOUSE_MAX_EVENTS: usize = 16_384;
 const FOREGROUND_PREVIEW_MIN_FPS: f32 = 5.0;
 const FOREGROUND_PREVIEW_MIN_SAMPLES: u64 = 5;
 
-fn query_foreground_pid() -> Option<u32> {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        return None;
+fn signal_named_event(name: &str) {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let opened = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) }
+        .or_else(|_| unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) });
+    if let Ok(raw) = opened {
+        if let Ok(handle) = OwnedWinHandle::from_win32(raw) {
+            let _ = unsafe { SetEvent(handle.as_win32()) };
+        }
     }
-    let mut pid: u32 = 0;
-    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    (pid != 0).then_some(pid)
+}
+
+fn create_named_event(name: &str) -> Option<OwnedWinHandle> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let raw = unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }.ok()?;
+    OwnedWinHandle::from_win32(raw).ok()
+}
+
+fn signal_open_overlay_tab_event() {
+    signal_named_event(OPEN_OVERLAY_TAB_EVENT);
+}
+
+fn signal_open_history_tab_event() {
+    signal_named_event(OPEN_HISTORY_TAB_EVENT);
+}
+
+pub(crate) fn create_open_overlay_tab_event() -> Option<OwnedWinHandle> {
+    create_named_event(OPEN_OVERLAY_TAB_EVENT)
+}
+
+pub(crate) fn create_open_history_tab_event() -> Option<OwnedWinHandle> {
+    create_named_event(OPEN_HISTORY_TAB_EVENT)
 }
 
 fn query_process_exe_basename(pid: u32) -> Option<String> {
@@ -254,7 +286,7 @@ fn focus_existing_ui_window() {
         if !hwnd.0.is_null() {
             unsafe {
                 let cmd = if IsIconic(hwnd).as_bool() {
-                    SW_RESTORE
+                    SW_SHOWNORMAL
                 } else {
                     SW_SHOW
                 };
@@ -291,10 +323,27 @@ fn post_window_msg(hwnd_raw: &AtomicIsize, msg: u32) {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PinnedTarget {
+    pid: u32,
+    exe_name: String,
+    exe_path: Option<String>,
+}
+
+fn next_overlay_preset(current: OverlayPreset) -> OverlayPreset {
+    match current {
+        OverlayPreset::CompactBar => OverlayPreset::MinimalFps,
+        OverlayPreset::MinimalFps => OverlayPreset::DetailedCard,
+        OverlayPreset::DetailedCard => OverlayPreset::FullMonitor,
+        OverlayPreset::FullMonitor => OverlayPreset::CompactBar,
+    }
+}
+
 struct DaemonContext {
     config: Arc<ArcSwap<AppConfig>>,
     config_lock: Mutex<()>,
     config_path: PathBuf,
+    db_path: PathBuf,
     start_instant: Instant,
     is_elevated: bool,
     embedded_mode: bool,
@@ -302,6 +351,8 @@ struct DaemonContext {
     tray_hwnd: AtomicIsize,
     ui_last_heartbeat_ms: AtomicU64,
     process_scan_active: AtomicBool,
+    stats_polling_active: AtomicBool,
+    etw_health: Mutex<(u32, u32, u64)>,
     mock_forced_preview: AtomicBool,
     mock_tick: AtomicU64,
     mock_history: Mutex<Vec<f32>>,
@@ -314,7 +365,9 @@ struct DaemonContext {
     etw: Mutex<Option<EtwFpsEngine>>,
     sessions: Mutex<SessionManager>,
     active_db_session: Mutex<Option<(i64, ActiveSessionInfo)>>,
+    pinned_target: Mutex<Option<PinnedTarget>>,
     overlay: Mutex<Option<OverlayController>>,
+    weather: Mutex<WeatherController>,
     updater: Arc<updater::UpdateManager>,
 }
 
@@ -358,8 +411,17 @@ impl DaemonContext {
         post_window_msg(&self.tray_hwnd, WM_APP_SYNC_TRAY);
     }
 
-    fn spawn_or_show_ui(&self) -> Result<(), String> {
+    fn spawn_or_show_ui(&self, open_overlay_tab: bool) -> Result<(), String> {
+        self.spawn_or_show_ui_tab(open_overlay_tab.then_some("overlay"))
+    }
+
+    fn spawn_or_show_ui_tab(&self, tab: Option<&str>) -> Result<(), String> {
         self.touch_ui_heartbeat();
+        match tab {
+            Some("overlay") => signal_open_overlay_tab_event(),
+            Some("history") => signal_open_history_tab_event(),
+            _ => {}
+        }
         if self.embedded_mode {
             focus_existing_ui_window();
             return Ok(());
@@ -388,10 +450,12 @@ impl DaemonContext {
             msg
         })?;
         let pid_str = std::process::id().to_string();
-        match Command::new(exe_path)
-            .args(["--ui", "--daemon-pid", &pid_str])
-            .spawn()
-        {
+        let mut args = vec!["--ui", "--daemon-pid", &pid_str];
+        if let Some(tab_name) = tab {
+            args.push("--tab");
+            args.push(tab_name);
+        }
+        match Command::new(exe_path).args(&args).spawn() {
             Ok(child) => {
                 if let Some(job) = &self.job_object {
                     let raw = HANDLE(child.as_raw_handle());
@@ -446,11 +510,49 @@ impl DaemonContext {
         let _ = self.update_config_and_save(mutate);
     }
 
+    /// Update runtime-only `overlay.preview_mode` strictly in memory (never written to disk).
+    fn set_preview_runtime(&self, enabled: bool) {
+        let _lock = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = (**self.config.load()).clone();
+        if next.overlay.preview_mode == enabled {
+            if let Some(overlay) = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                overlay.set_preview(enabled);
+            }
+            return;
+        }
+        next.overlay.preview_mode = enabled;
+        self.config.store(Arc::new(next));
+        if let Some(overlay) = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            overlay.set_preview(enabled);
+        }
+        self.notify_tray_sync();
+    }
+
+    fn apply_etw_health_to_snapshot(&self, snap: &mut wg_core::model::MetricsSnapshot) {
+        let (events_lost, buffers_lost, decode_fallback) = *self
+            .etw_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        snap.diagnostics.etw_events_lost = events_lost;
+        snap.diagnostics.etw_buffers_lost = buffers_lost;
+        snap.diagnostics.etw_decode_fallback_count = decode_fallback;
+    }
+
     fn sync_autostart_from_config(cfg: &AppConfig) {
-        let current = autostart::is_enabled();
-        if current != cfg.general.autostart {
-            if let Err(err) = autostart::set_enabled(cfg.general.autostart) {
-                warn!(error = %err, "failed to sync autostart registry setting");
+        let current = autostart::read_command();
+        if cfg.general.autostart {
+            let Ok(exe_path) = std::env::current_exe() else {
+                return;
+            };
+            let desired = autostart::desired_command(&exe_path, cfg.general.autostart_delay_secs);
+            if current.as_deref() != Some(desired.as_str()) {
+                if let Err(err) = autostart::set_enabled(true, cfg.general.autostart_delay_secs) {
+                    warn!(error = %err, "failed to sync autostart registry setting");
+                }
+            }
+        } else if current.is_some() {
+            if let Err(err) = autostart::set_enabled(false, 0) {
+                warn!(error = %err, "failed to disable autostart registry setting");
             }
         }
     }
@@ -484,9 +586,27 @@ impl DaemonContext {
                         .unwrap_or_else(|e| e.into_inner()) = Some((db_id, info.clone()));
                     self.sensors.update_active_session(Some(info.clone()));
 
+                    if !info.is_mock {
+                        self.mock_forced_preview.store(false, Ordering::Release);
+                        let _lock = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut next = (**self.config.load()).clone();
+                        if next.overlay.preview_mode {
+                            next.overlay.preview_mode = false;
+                            self.config.store(Arc::new(next));
+                            info!(
+                                pid = info.pid,
+                                exe = %info.exe_name,
+                                "auto-disabled overlay preview_mode for real game session"
+                            );
+                        }
+                    }
+
                     if let Some(overlay) =
                         self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                     {
+                        if !info.is_mock {
+                            overlay.set_preview(false);
+                        }
                         if info.pid != 0 {
                             overlay.set_target_pid(Some(info.pid));
                         } else if info.is_mock {
@@ -546,13 +666,39 @@ impl DaemonContext {
                     self.sensors.update_active_session(None);
                     self.sensors.update_fps(FpsMetrics::default());
 
+                    {
+                        let mut pinned = self
+                            .pinned_target
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if pinned.as_ref().is_some_and(|t| t.pid == info.pid) {
+                            info!(pid = info.pid, exe = %info.exe_name, "clearing pinned target after session ended");
+                            *pinned = None;
+                        }
+                    }
+
+                    let cfg_snapshot = self.config.load();
+                    if !info.is_mock && cfg_snapshot.reports.max_retained_sessions > 0 {
+                        let keep = cfg_snapshot.reports.max_retained_sessions;
+                        if let Err(err) = self.storage.prune_old_sessions(keep) {
+                            warn!(error = %err, keep, "failed to auto-prune old sessions");
+                        }
+                    }
+
                     if let Some(overlay) =
                         self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                     {
                         overlay.set_target_pid(None);
                         if self.mock_forced_preview.swap(false, Ordering::AcqRel) {
-                            let cfg = self.config.load();
-                            overlay.set_preview(cfg.overlay.preview_mode);
+                            overlay.set_preview(cfg_snapshot.overlay.preview_mode);
+                        }
+                    }
+                    if !info.is_mock
+                        && !cfg_snapshot.reports.disable_auto_popup
+                        && cfg_snapshot.reports.popup_report_after_game
+                    {
+                        if let Err(err) = self.spawn_or_show_ui_tab(Some("history")) {
+                            warn!(error = %err, "failed to auto-popup history report after game");
                         }
                     }
                     self.notify_tray_sync();
@@ -569,7 +715,7 @@ impl DaemonContext {
                 uptime_secs: self.start_instant.elapsed().as_secs(),
             },
             IpcRequest::ShowUi => {
-                if let Err(err) = self.spawn_or_show_ui() {
+                if let Err(err) = self.spawn_or_show_ui(false) {
                     warn!(error = %err, "ShowUi IPC failed to launch UI");
                 }
                 IpcResponse::Ack
@@ -600,7 +746,8 @@ impl DaemonContext {
             }
             IpcRequest::GetSnapshot => {
                 self.touch_ui_heartbeat();
-                let snap = (*self.sensors.latest()).clone();
+                let mut snap = (*self.sensors.latest()).clone();
+                self.apply_etw_health_to_snapshot(&mut snap);
                 IpcResponse::Snapshot(snap)
             }
             IpcRequest::GetConfig => {
@@ -610,16 +757,38 @@ impl DaemonContext {
             }
             IpcRequest::UpdateConfig(new_cfg) => {
                 self.touch_ui_heartbeat();
+                let has_real_game = self
+                    .active_db_session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(_, info)| !info.is_mock);
                 let saved = self.update_config_and_save(|cfg| {
+                    // Preserve active runtime preview state in memory (it is `#[serde(skip)]`).
+                    let keep_preview = cfg.overlay.preview_mode && !has_real_game;
                     *cfg = new_cfg;
+                    cfg.overlay.preview_mode = keep_preview;
                 });
                 Self::sync_autostart_from_config(&saved);
+                self.sensors
+                    .update_config(SensorEngineConfig::from_app_config(&saved));
+                self.weather
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_config(&saved.reports, &saved.update);
                 IpcResponse::Config(saved)
             }
             IpcRequest::SetOverlayPreview(enabled) => {
                 self.touch_ui_heartbeat();
                 self.mock_forced_preview.store(false, Ordering::Release);
-                self.apply_overlay_only(|cfg| cfg.overlay.preview_mode = enabled);
+                let has_real_game = self
+                    .active_db_session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(_, info)| !info.is_mock);
+                let effective = enabled && !has_real_game;
+                self.set_preview_runtime(effective);
                 IpcResponse::Ack
             }
             IpcRequest::SetOverlayVisible(enabled) => {
@@ -642,6 +811,11 @@ impl DaemonContext {
             IpcRequest::SetProcessScanActive(active) => {
                 self.touch_ui_heartbeat();
                 self.process_scan_active.store(active, Ordering::Release);
+                IpcResponse::Ack
+            }
+            IpcRequest::SetStatsPolling(active) => {
+                self.touch_ui_heartbeat();
+                self.stats_polling_active.store(active, Ordering::Release);
                 IpcResponse::Ack
             }
             IpcRequest::GetTopProcesses => {
@@ -757,6 +931,109 @@ impl DaemonContext {
                 self.touch_ui_heartbeat();
                 IpcResponse::UpdateState(self.updater.cancel_download())
             }
+            IpcRequest::PinTargetProcess {
+                pid,
+                exe_name,
+                exe_path,
+            } => {
+                self.touch_ui_heartbeat();
+                if pid == 0 {
+                    return IpcResponse::Error("无法强绑 PID 0 进程".to_string());
+                }
+                let clean_name = if exe_name.trim().is_empty() {
+                    query_process_exe_basename(pid).unwrap_or_else(|| format!("pid_{pid}.exe"))
+                } else {
+                    exe_name.trim().to_string()
+                };
+                {
+                    let mut mgr = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if mgr.active_session().is_some_and(|s| s.pid != pid) {
+                        let _ = mgr.stop_active_session(SessionEndReason::UserStopped);
+                    }
+                    match mgr.start_session(
+                        pid,
+                        clean_name.clone(),
+                        exe_path.clone(),
+                        RenderApi::Unknown,
+                        false,
+                    ) {
+                        Ok(info) => {
+                            *self
+                                .pinned_target
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(PinnedTarget {
+                                pid,
+                                exe_name: clean_name,
+                                exe_path,
+                            });
+                            if let Some(overlay) =
+                                self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                            {
+                                overlay.set_target_pid(Some(pid));
+                            }
+                            self.sensors.set_power_mode(PowerMode::InGameOverlay);
+                            self.sensors.update_active_session(Some(info.clone()));
+                            IpcResponse::SessionStarted(info)
+                        }
+                        Err(err) => IpcResponse::Error(format!("强绑目标进程失败: {err}")),
+                    }
+                }
+            }
+            IpcRequest::UnpinTargetProcess => {
+                self.touch_ui_heartbeat();
+                let removed = self
+                    .pinned_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(target) = removed {
+                    info!(pid = target.pid, exe = %target.exe_name, path = ?target.exe_path, "unpinned target process");
+                    let mut mgr = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if mgr.active_session().is_some_and(|s| s.pid == target.pid) {
+                        let _ = mgr.stop_active_session(SessionEndReason::UserStopped);
+                    }
+                }
+                if let Some(overlay) =
+                    self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                {
+                    overlay.set_target_pid(None);
+                }
+                IpcResponse::Ack
+            }
+            IpcRequest::GetCacheSummary => {
+                self.touch_ui_heartbeat();
+                let session_count = self
+                    .storage
+                    .storage_stats()
+                    .map(|s| s.session_count)
+                    .unwrap_or(0);
+                let summary = cache_cleanup::compute_cache_summary(
+                    &AppConfig::default_data_dir(),
+                    &self.db_path,
+                    session_count,
+                );
+                IpcResponse::CacheSummary(summary)
+            }
+            IpcRequest::CleanupCache {
+                clear_logs,
+                vacuum_db,
+                clear_history,
+                prune_keep_latest,
+            } => {
+                self.touch_ui_heartbeat();
+                match cache_cleanup::perform_cache_cleanup(
+                    &AppConfig::default_data_dir(),
+                    &self.db_path,
+                    &self.storage,
+                    clear_logs,
+                    vacuum_db,
+                    clear_history,
+                    prune_keep_latest,
+                ) {
+                    Ok(res) => IpcResponse::CacheCleanup(res),
+                    Err(err) => IpcResponse::Error(err),
+                }
+            }
             IpcRequest::ApplyDownloadedUpdate => {
                 self.touch_ui_heartbeat();
                 match self.updater.apply_downloaded(std::process::id()) {
@@ -817,6 +1094,8 @@ impl DaemonContext {
             is_degraded: false,
             render_api: RenderApi::Dxgi,
             mouse_polling_hz: existing_mouse.or(Some(1000)),
+            present_mode: PresentMode::HardwareIndependentFlip,
+            primary_swapchain: 0,
         }
     }
 }
@@ -864,7 +1143,7 @@ struct DaemonInit {
 
 fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
     let config_path = AppConfig::default_config_path();
-    let config = match AppConfig::load_from(&config_path) {
+    let mut config = match AppConfig::load_from(&config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
             warn!(error = %err, "failed to load config; using defaults");
@@ -875,6 +1154,10 @@ fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
         if let Err(err) = config.save_to(&config_path) {
             warn!(error = %err, path = %config_path.display(), "failed to write initial default config");
         }
+    }
+    if config.overlay.preview_mode {
+        info!("clearing persisted overlay preview_mode on daemon startup");
+        config.overlay.preview_mode = false;
     }
 
     let db_path = config.default_db_path();
@@ -943,10 +1226,13 @@ fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
         }
     };
 
+    let weather_ctrl = WeatherController::new(Arc::clone(&sensors), &config.reports, &config.update);
+
     let ctx = Arc::new(DaemonContext {
         config: Arc::new(ArcSwap::from_pointee(config.clone())),
         config_lock: Mutex::new(()),
         config_path,
+        db_path: db_path.clone(),
         start_instant: Instant::now(),
         is_elevated,
         embedded_mode,
@@ -954,6 +1240,8 @@ fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
         tray_hwnd: AtomicIsize::new(0),
         ui_last_heartbeat_ms: AtomicU64::new(0),
         process_scan_active: AtomicBool::new(false),
+        stats_polling_active: AtomicBool::new(false),
+        etw_health: Mutex::new((0, 0, 0)),
         mock_forced_preview: AtomicBool::new(false),
         mock_tick: AtomicU64::new(0),
         mock_history: Mutex::new(Vec::with_capacity(FRAME_TIME_HISTORY_CAP)),
@@ -966,7 +1254,9 @@ fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
         etw: Mutex::new(Some(etw_engine)),
         sessions: Mutex::new(session_manager),
         active_db_session: Mutex::new(None),
+        pinned_target: Mutex::new(None),
         overlay: Mutex::new(overlay_controller),
+        weather: Mutex::new(weather_ctrl),
         updater: Arc::new(updater::UpdateManager::new(
             wg_core::APP_VERSION,
             wg_core::is_portable_mode(),
@@ -1022,6 +1312,10 @@ fn shutdown_daemon_components(
 ) {
     info!("WatchGame daemon shutting down");
     ctx.updater.cancel_active();
+    ctx.weather
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shutdown();
     shutdown.cancel();
 
     if let Some(mut ipc) = ipc_server.take() {
@@ -1118,24 +1412,25 @@ pub fn run_daemon(start_minimized: bool) -> i32 {
             is_elevated,
             move |action| match action {
                 TrayAction::ShowUi => {
-                    if let Err(err) = ctx_tray.spawn_or_show_ui() {
+                    if let Err(err) = ctx_tray.spawn_or_show_ui(false) {
                         warn!(error = %err, "tray ShowUi failed to launch UI");
+                    }
+                }
+                TrayAction::OpenOverlaySettings => {
+                    if let Err(err) = ctx_tray.spawn_or_show_ui(true) {
+                        warn!(error = %err, "tray OpenOverlaySettings failed to launch UI");
                     }
                 }
                 TrayAction::ToggleOverlayVisible => {
                     ctx_tray.apply_overlay_only(|c| c.overlay.enabled = !c.overlay.enabled);
-                }
-                TrayAction::ToggleOverlayPreview => {
-                    ctx_tray.mock_forced_preview.store(false, Ordering::Release);
-                    ctx_tray
-                        .apply_overlay_only(|c| c.overlay.preview_mode = !c.overlay.preview_mode);
                 }
                 TrayAction::ToggleOverlayLock => {
                     ctx_tray.apply_overlay_only(|c| c.overlay.locked = !c.overlay.locked);
                 }
                 TrayAction::ToggleAutostart => {
                     let target = !autostart::is_enabled();
-                    match autostart::set_enabled(target) {
+                    let delay = ctx_tray.config.load().general.autostart_delay_secs;
+                    match autostart::set_enabled(target, delay) {
                         Ok(()) => {
                             let _ = ctx_tray
                                 .update_config_and_save(|c| c.general.autostart = target);
@@ -1169,7 +1464,7 @@ pub fn run_daemon(start_minimized: bool) -> i32 {
     );
 
     if !start_minimized {
-        if let Err(err) = ctx.spawn_or_show_ui() {
+        if let Err(err) = ctx.spawn_or_show_ui(false) {
             tracing::error!(error = %err, "initial UI launch failed");
             crate::show_error_dialog(
                 crate::ERROR_DIALOG_TITLE,
@@ -1240,8 +1535,11 @@ fn daemon_background_loop(
 ) {
     let timer = HighResTimer::new().ok();
     let mut last_scan = Instant::now() - GAME_SCAN_INTERVAL;
+    let mut last_etw_health = Instant::now() - ETW_HEALTH_INTERVAL;
     let mut last_sample_write = Instant::now() - Duration::from_secs(10);
     let mut last_proc_snapshot = Instant::now();
+    let mut last_session_sample_count: u64 = 0;
+    let mut heuristic_state = HeuristicAutoDetectState::new();
     let mut mouse_window = TimestampMouseWindow::default();
 
     while !cancel.is_cancelled() {
@@ -1261,10 +1559,15 @@ fn daemon_background_loop(
                         .unwrap_or_else(|e| e.into_inner())
                         .reset_lows(None);
                 }
+                OverlayEvent::CyclePreset => {
+                    ctx.apply_overlay_only(|c| {
+                        c.overlay.preset = next_overlay_preset(c.overlay.preset);
+                    });
+                }
                 OverlayEvent::PositionDragged { offset_x, offset_y } => {
                     ctx.apply_overlay_only(|c| {
-                        c.overlay.offset_x = offset_x as f32;
-                        c.overlay.offset_y = offset_y as f32;
+                        c.overlay.offset_x = (offset_x as f32).clamp(0.0, 600.0);
+                        c.overlay.offset_y = (offset_y as f32).clamp(0.0, 600.0);
                     });
                 }
                 OverlayEvent::MouseActivity { timestamp_ns } => {
@@ -1277,16 +1580,33 @@ fn daemon_background_loop(
         // 2. Drain session lifecycle events and persist starts/ends to SQLite.
         ctx.handle_session_events(&session_event_rx);
 
-        // 3. Reap exited game sessions (kernel wait thread already set ended_once).
-        let active_info = {
+        // 3. Reap exited game sessions (kernel wait thread or PidPolling already set ended_once).
+        let (active_info, is_active_heuristic) = {
             let mut mgr = ctx.sessions.lock().unwrap_or_else(|e| e.into_inner());
             mgr.reap_ended();
-            mgr.active_session()
+            (mgr.active_session(), mgr.is_active_heuristic())
         };
         // Re-drain in case reaping coincided with exit event.
         ctx.handle_session_events(&session_event_rx);
 
         let cfg = ctx.config.load();
+        let ui_recent = ctx.has_recent_ui_activity();
+
+        // `preview_mode` ironclad rule: force off immediately on UI disconnect (>5s) or real game.
+        let has_real_game = active_info.as_ref().is_some_and(|s| !s.is_mock);
+        if cfg.overlay.preview_mode && (!ui_recent || has_real_game) {
+            info!(
+                ui_recent,
+                has_real_game, "auto-disabling runtime overlay preview_mode"
+            );
+            ctx.set_preview_runtime(false);
+        } else if !ui_recent && ctx.mock_forced_preview.swap(false, Ordering::AcqRel) {
+            if let Some(overlay) = ctx.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                overlay.set_preview(false);
+            }
+            ctx.notify_tray_sync();
+        }
+
         let etw_status = ctx
             .etw
             .lock()
@@ -1297,10 +1617,34 @@ fn daemon_background_loop(
         let is_etw_active = matches!(etw_status, EtwStatus::Active);
         ctx.sensors.update_etw_status(etw_status);
 
+        // Periodically refresh ETW health counters and publish into shared snapshot.
+        let now_instant = Instant::now();
+        if now_instant.duration_since(last_etw_health) >= ETW_HEALTH_INTERVAL {
+            last_etw_health = now_instant;
+            let health = ctx
+                .etw
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|e| {
+                    let h = e.health_stats();
+                    (h.events_lost, h.buffers_lost, h.decode_fallback_count)
+                })
+                .unwrap_or((0, 0, 0));
+            *ctx.etw_health.lock().unwrap_or_else(|e| e.into_inner()) = health;
+            ctx.sensors.snapshot().rcu(|cur| {
+                let mut next = (**cur).clone();
+                next.diagnostics.etw_events_lost = health.0;
+                next.diagnostics.etw_buffers_lost = health.1;
+                next.diagnostics.etw_decode_fallback_count = health.2;
+                next
+            });
+        }
+
         // 4. PowerMode switching.
         let next_mode = if active_info.is_some() {
             PowerMode::InGameOverlay
-        } else if ctx.has_recent_ui_activity() {
+        } else if ui_recent {
             PowerMode::DesktopVisible
         } else if cfg.general.idle_sleep_enabled {
             PowerMode::TrayIdle
@@ -1309,8 +1653,7 @@ fn daemon_background_loop(
         };
         ctx.sensors.set_power_mode(next_mode);
 
-        // 5. Push FPS snapshot & record game samples.
-        let now_instant = Instant::now();
+        // 5. Push FPS snapshot, feed session histogram & record game samples.
         if let Some(mut info) = active_info {
             let current_db_id = ctx
                 .active_db_session
@@ -1323,24 +1666,57 @@ fn daemon_background_loop(
             ctx.sensors.update_active_session(Some(info.clone()));
 
             let latest_snap = ctx.sensors.latest();
-            let fps_metrics = if info.is_mock && info.pid == 0 {
-                ctx.build_mock_fps_metrics(mouse_hz)
+            let (fps_metrics, drained_dts) = if info.is_mock && info.pid == 0 {
+                let m = ctx.build_mock_fps_metrics(mouse_hz);
+                let dt = if m.frame_time_ms > 0.0 {
+                    vec![m.frame_time_ms]
+                } else {
+                    Vec::new()
+                };
+                (m, dt)
             } else {
                 let mut tracker = ctx.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                let drained = tracker.drain_session_frame_times_ms(info.pid);
                 let mut m = tracker.snapshot(Some(info.pid), current_qpc_ns());
                 m.mouse_polling_hz = mouse_hz;
-                m
+                (m, drained)
             };
 
-            ctx.sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_session_fps(
+            let has_recent_present = !drained_dts.is_empty()
+                || fps_metrics.fps > 0.0
+                || fps_metrics.sample_count > last_session_sample_count;
+            last_session_sample_count = fps_metrics.sample_count;
+
+            {
+                let mgr = ctx.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                for dt_ms in drained_dts {
+                    mgr.record_session_frame_time_ms(dt_ms);
+                }
+                mgr.record_session_fps(
                     fps_metrics.fps,
                     fps_metrics.fps_1_low,
                     fps_metrics.fps_01_low,
                 );
+            }
             ctx.sensors.update_fps(fps_metrics.clone());
+
+            if is_active_heuristic
+                && heuristic_state.should_end_idle_heuristic(true, has_recent_present, now_instant)
+            {
+                info!(
+                    pid = info.pid,
+                    exe = %info.exe_name,
+                    "ending idle heuristic session with IdleTimeout"
+                );
+                let _ = ctx
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stop_active_session(SessionEndReason::IdleTimeout);
+                last_session_sample_count = 0;
+                ctx.handle_session_events(&session_event_rx);
+                continue;
+            }
 
             let sample_interval =
                 Duration::from_millis(cfg.general.sample_interval_ms.clamp(250, 10_000));
@@ -1402,13 +1778,14 @@ fn daemon_background_loop(
                 }
             }
         } else {
+            last_session_sample_count = 0;
             ctx.sensors.update_active_session(None);
             let mut next_fps = FpsMetrics {
                 mouse_polling_hz: mouse_hz,
                 ..Default::default()
             };
             if is_etw_active {
-                if let Some(fg_pid) = query_foreground_pid() {
+                if let Some((_fg_hwnd, fg_pid)) = query_foreground_presenting_pid() {
                     let self_pid = std::process::id();
                     if fg_pid != self_pid {
                         if let Some(exe_name) = query_process_exe_basename(fg_pid) {
@@ -1441,13 +1818,28 @@ fn daemon_background_loop(
             {
                 ctx.sensors.update_fps(next_fps);
             }
-            // 6. Periodically scan exact whitelist for game launch when idle.
+            // 6. Periodically scan exact whitelist, then heuristic foreground 3D auto-detect.
             if now_instant.duration_since(last_scan) >= GAME_SCAN_INTERVAL {
                 last_scan = now_instant;
                 let tracker_guard = ctx.tracker.lock().unwrap_or_else(|e| e.into_inner());
                 let started = {
                     let mut mgr = ctx.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    scan_for_game(&cfg.game_detection, &tracker_guard, &mut mgr)
+                    let wl = scan_for_game(&cfg.game_detection, &tracker_guard, &mut mgr);
+                    if wl.is_some() {
+                        heuristic_state.reset_all();
+                        wl
+                    } else if is_etw_active && cfg.game_detection.auto_detect_foreground_3d {
+                        scan_for_foreground_heuristic(
+                            &cfg.game_detection,
+                            &tracker_guard,
+                            &mut mgr,
+                            &mut heuristic_state,
+                            now_instant,
+                        )
+                    } else {
+                        heuristic_state.reset_pending();
+                        None
+                    }
                 };
                 drop(tracker_guard);
                 if started.is_some() {

@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
+use wg_core::config::SensorConfig;
 use wg_core::handle::OwnedWinHandle;
 use wg_core::model::{DiskMetrics, MetricsSnapshot, PowerMode};
 use windows::core::PCWSTR;
@@ -28,6 +29,7 @@ const DRIVE_FIXED: u32 = 3;
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 const MAX_PHYSICAL_DRIVES: u32 = 8;
 const ACCESS_DENIED_COOLDOWN: Duration = Duration::from_secs(300);
+const DEBUG_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
@@ -129,13 +131,17 @@ impl PhysicalDriveState {
         }
     }
 
-    fn poll(&mut self, now: Instant) {
+    fn poll(&mut self, now: Instant, safe_storage_mode: bool) {
         self.ensure_open(now);
         let PhysicalDriveAccess::Open(ref handle) = self.access else {
             return;
         };
 
         let mut hit_access_denied = false;
+
+        // Safe storage mode strictly uses standard OS IOCTL_STORAGE_QUERY_PROPERTY.
+        // Raw ATA/SMART pass-through IOCTLs are intentionally never issued here.
+        let _storage_query_only = safe_storage_mode;
 
         if self.temp_supported {
             match query_drive_temperature(handle) {
@@ -226,17 +232,29 @@ enum PerfQueryResult {
 /// Low-frequency disk capacity, temperature, and optional I/O throughput collector.
 ///
 /// Physical drive handles are cached as `OwnedWinHandle`s and access-denied paths enter a
-/// 5-minute cooldown instead of reopening on every poll. Paused automatically in `TrayIdle`.
+/// 5-minute cooldown instead of reopening on every poll. Paused automatically in `TrayIdle`,
+/// and skipped completely when `SensorConfig::disable_drive_scan` is enabled.
+/// Uses standard OS `IOCTL_STORAGE_QUERY_PROPERTY` only (no raw ATA pass-through).
 pub struct DiskCollector {
     slow_interval: Duration,
     idle_sleep_enabled: bool,
+    sensor_config: SensorConfig,
     drives: Vec<PhysicalDriveState>,
     volume_to_disk: HashMap<char, u32>,
     volumes_mapped: bool,
+    last_debug_log: Option<Instant>,
 }
 
 impl DiskCollector {
     pub fn new(slow_interval: Duration, idle_sleep_enabled: bool) -> Self {
+        Self::new_with_sensor_config(slow_interval, idle_sleep_enabled, SensorConfig::default())
+    }
+
+    pub fn new_with_sensor_config(
+        slow_interval: Duration,
+        idle_sleep_enabled: bool,
+        sensor_config: SensorConfig,
+    ) -> Self {
         let clamped = slow_interval.max(Duration::from_secs(5));
         let drives = (0..MAX_PHYSICAL_DRIVES)
             .map(PhysicalDriveState::new)
@@ -244,13 +262,75 @@ impl DiskCollector {
         Self {
             slow_interval: clamped,
             idle_sleep_enabled,
+            sensor_config,
             drives,
             volume_to_disk: HashMap::new(),
             volumes_mapped: false,
+            last_debug_log: None,
+        }
+    }
+
+    pub fn sensor_config(&self) -> &SensorConfig {
+        &self.sensor_config
+    }
+
+    /// Apply updated `SensorConfig` flags immediately.
+    ///
+    /// When `disable_drive_scan` becomes `true`, all cached physical drive handles are closed
+    /// immediately to avoid holding open handles to sleeping drives.
+    pub fn apply_sensor_config(&mut self, cfg: &SensorConfig) {
+        let prev_disable = self.sensor_config.disable_drive_scan;
+        let prev_safe = self.sensor_config.safe_storage_mode;
+        let prev_debug = self.sensor_config.debug_mode;
+        self.sensor_config = cfg.clone();
+
+        if cfg.disable_drive_scan {
+            let had_open = self
+                .drives
+                .iter()
+                .any(|d| matches!(d.access, PhysicalDriveAccess::Open(_)));
+            if had_open || !prev_disable {
+                for drive in &mut self.drives {
+                    drive.access = PhysicalDriveAccess::Unprobed;
+                }
+                self.volume_to_disk.clear();
+                self.volumes_mapped = false;
+            }
+            if (!prev_disable) || cfg.debug_mode || prev_debug {
+                tracing::info!(
+                    disable_drive_scan = true,
+                    released_handles = had_open,
+                    "disk scan disabled by configuration"
+                );
+            }
+        } else if (prev_disable || prev_safe != cfg.safe_storage_mode)
+            && (cfg.debug_mode || prev_debug)
+        {
+            tracing::info!(
+                disable_drive_scan = cfg.disable_drive_scan,
+                safe_storage_mode = cfg.safe_storage_mode,
+                "disk sensor configuration updated"
+            );
         }
     }
 
     pub fn sample(&mut self, now: Instant) -> Vec<DiskMetrics> {
+        if self.sensor_config.disable_drive_scan {
+            if self.sensor_config.debug_mode
+                && self
+                    .last_debug_log
+                    .is_none_or(|last| now.saturating_duration_since(last) >= DEBUG_LOG_INTERVAL)
+            {
+                self.last_debug_log = Some(now);
+                tracing::debug!(
+                    disable_drive_scan = true,
+                    safe_storage_mode = self.sensor_config.safe_storage_mode,
+                    "disk sensor scan skipped"
+                );
+            }
+            return Vec::new();
+        }
+
         let logical = query_logical_drives();
         if !self.volumes_mapped {
             for (letter, _, _) in &logical {
@@ -261,8 +341,9 @@ impl DiskCollector {
             self.volumes_mapped = true;
         }
 
+        let safe_storage_mode = self.sensor_config.safe_storage_mode;
         for drive in &mut self.drives {
-            drive.poll(now);
+            drive.poll(now, safe_storage_mode);
         }
 
         let mut out = Vec::with_capacity(logical.len());
@@ -323,6 +404,20 @@ impl DiskCollector {
                     active_pct: d.last_active_pct,
                 });
             }
+        }
+
+        if self.sensor_config.debug_mode
+            && self
+                .last_debug_log
+                .is_none_or(|last| now.saturating_duration_since(last) >= DEBUG_LOG_INTERVAL)
+        {
+            self.last_debug_log = Some(now);
+            tracing::debug!(
+                disk_count = out.len(),
+                safe_storage_mode = self.sensor_config.safe_storage_mode,
+                query_method = "IOCTL_STORAGE_QUERY_PROPERTY",
+                "disk sensor debug summary"
+            );
         }
 
         out
@@ -535,6 +630,9 @@ impl MetricSource for DiskCollector {
     }
 
     fn min_interval(&self, mode: PowerMode) -> Option<Duration> {
+        if self.sensor_config.disable_drive_scan {
+            return None;
+        }
         match mode {
             PowerMode::DesktopVisible => Some(self.slow_interval),
             PowerMode::InGameOverlay => Some(self.slow_interval.saturating_mul(2)),
@@ -549,6 +647,19 @@ impl MetricSource for DiskCollector {
     }
 
     fn refresh(&mut self, now: Instant, _mode: PowerMode, snapshot: &mut MetricsSnapshot) {
+        if self.sensor_config.disable_drive_scan {
+            snapshot.disks.clear();
+            return;
+        }
         snapshot.disks = self.sample(now);
+    }
+
+    fn update_sensor_config(&mut self, cfg: &SensorConfig) {
+        self.apply_sensor_config(cfg);
+    }
+
+    fn update_intervals(&mut self, slow_interval: Duration, idle_sleep_enabled: bool) {
+        self.slow_interval = slow_interval.max(Duration::from_secs(5));
+        self.idle_sleep_enabled = idle_sleep_enabled;
     }
 }

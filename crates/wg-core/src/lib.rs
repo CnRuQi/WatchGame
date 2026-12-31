@@ -3,6 +3,7 @@ pub mod handle;
 pub mod ipc;
 pub mod logging;
 pub mod model;
+pub mod window_rules;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "CnRuQi/WatchGame";
@@ -11,7 +12,7 @@ pub use config::{
     exe_dir, is_portable_mode, is_portable_mode_from, resolve_default_data_dir_from,
     resolve_portable_data_dir_from, AnchorPosition, AppConfig, ConfigError, GameDetectionConfig,
     GeneralConfig, HudItemConfig, OverlayConfig, OverlayPreset, ProcessClassification, ProxyMode,
-    ThemeMode, ThresholdColors, UpdateConfig,
+    ReportConfig, SensorConfig, TextEdgeStyle, ThemeMode, ThresholdColors, UpdateConfig,
 };
 pub use handle::{
     current_process_handle_count, is_current_process_elevated, is_low_integrity_process,
@@ -24,9 +25,13 @@ pub use ipc::{
 };
 pub use logging::{default_log_dir, init_logging, LogGuard};
 pub use model::{
-    ActiveSessionInfo, CpuMetrics, DiagPoint, DiskMetrics, EtwStatus, ExportFormat, FpsMetrics,
-    GpuMetrics, GpuVendor, MemoryMetrics, MetricsSnapshot, NetworkMetrics, PowerMode, ProcessEntry,
-    ProcessSnapshotRow, RenderApi, SelfDiagnostics, SessionDetail, SessionEndReason,
-    SessionSampleRow, SessionSummary, StorageStats, UpdateInfo, UpdateStateSnapshot, UpdateStatus,
+    ActiveSessionInfo, CacheCleanupResult, CacheSummary, CpuMetrics, DiagPoint, DiskMetrics,
+    EtwStatus, ExportFormat, FpsMetrics, GpuMetrics, GpuVendor, MemoryMetrics, MetricsSnapshot,
+    NetworkMetrics, PawnIoStatus, PowerMode, PresentMode, ProcessEntry, ProcessSnapshotRow,
+    RenderApi, SelfDiagnostics, SessionDetail, SessionEndReason, SessionSampleRow, SessionSummary,
+    StorageStats, UpdateInfo, UpdateStateSnapshot, UpdateStatus, WeatherInfo,
     FRAME_TIME_HISTORY_CAP,
+};
+pub use window_rules::{
+    is_shell_or_desktop_class, presenting_process_from_children, UWP_CORE_CLASS, UWP_FRAME_CLASS,
 };

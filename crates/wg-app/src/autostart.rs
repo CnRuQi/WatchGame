@@ -20,11 +20,11 @@ impl Drop for RegKeyGuard {
     }
 }
 
-pub fn is_enabled() -> bool {
+pub fn read_command() -> Option<String> {
     let mut hkey = HKEY::default();
     let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_READ, &mut hkey) };
     if status != ERROR_SUCCESS {
-        return false;
+        return None;
     }
     let _guard = RegKeyGuard(hkey);
 
@@ -41,10 +41,10 @@ pub fn is_enabled() -> bool {
         )
     };
     if status != ERROR_SUCCESS || cb_data == 0 {
-        return false;
+        return None;
     }
     if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
-        return false;
+        return None;
     }
 
     let mut buf = vec![0u8; cb_data as usize];
@@ -59,7 +59,7 @@ pub fn is_enabled() -> bool {
         )
     };
     if status != ERROR_SUCCESS {
-        return false;
+        return None;
     }
 
     let u16_len = (cb_data as usize) / 2;
@@ -70,10 +70,24 @@ pub fn is_enabled() -> bool {
         .map(|&c| u16::from_le_bytes(c))
         .take_while(|&ch| ch != 0)
         .collect();
-    !String::from_utf16_lossy(&wide).trim().is_empty()
+    let s = String::from_utf16_lossy(&wide).trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
-pub fn set_enabled(enabled: bool) -> Result<(), String> {
+pub fn is_enabled() -> bool {
+    read_command().is_some()
+}
+
+pub fn desired_command(exe_path: &std::path::Path, delay_secs: u32) -> String {
+    let clamped = delay_secs.min(300);
+    if clamped > 0 {
+        format!("\"{}\" --minimized --startup-delay {clamped}", exe_path.display())
+    } else {
+        format!("\"{}\" --minimized", exe_path.display())
+    }
+}
+
+pub fn set_enabled(enabled: bool, delay_secs: u32) -> Result<(), String> {
     let mut hkey = HKEY::default();
     let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_WRITE, &mut hkey) };
     if status != ERROR_SUCCESS {
@@ -84,7 +98,7 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     if enabled {
         let exe_path =
             std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
-        let cmd = format!("\"{}\" --minimized", exe_path.display());
+        let cmd = desired_command(&exe_path, delay_secs);
         let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes =
             unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
@@ -100,4 +114,24 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn desired_command_formats_delay_flag() {
+        let exe = Path::new(r"C:\Apps\WatchGame.exe");
+        assert_eq!(desired_command(exe, 0), r#""C:\Apps\WatchGame.exe" --minimized"#);
+        assert_eq!(
+            desired_command(exe, 30),
+            r#""C:\Apps\WatchGame.exe" --minimized --startup-delay 30"#
+        );
+        assert_eq!(
+            desired_command(exe, 999),
+            r#""C:\Apps\WatchGame.exe" --minimized --startup-delay 300"#
+        );
+    }
 }

@@ -668,3 +668,115 @@ fn write_failure_backs_off_without_busy_spin_or_silent_drop() {
         .expect("session exists");
     assert_eq!(detail_after.samples.len(), 255);
 }
+
+#[test]
+fn prune_delete_all_and_vacuum_preserve_active_sessions_and_clean_orphans() {
+    let dir = TempDirGuard::new("prune_vacuum");
+    let db_path = dir.path.join("watchgame.db");
+    let handle = StorageHandle::open(&db_path).expect("open storage");
+
+    let base_ts: i64 = 1_760_010_000;
+    let mut ended_ids = Vec::new();
+    for idx in 0..4_i64 {
+        let start_unix = base_ts + idx * 100;
+        let sid = handle
+            .start_session(
+                format!("Game{idx}.exe"),
+                None,
+                Some(1000 + idx as u32),
+                start_unix,
+                RenderApi::D3D12,
+                false,
+            )
+            .expect("start ended session");
+        handle
+            .push_sample(sid, make_sample(start_unix * 1000, idx as usize))
+            .expect("push sample");
+        handle
+            .push_process_snapshot(sid, 500, "[]")
+            .expect("push snap");
+        handle
+            .end_session(
+                sid,
+                start_unix + 10,
+                10,
+                Some(120.0),
+                Some(90.0),
+                Some(75.0),
+                SessionEndReason::ProcessExited,
+            )
+            .expect("end session");
+        ended_ids.push(sid);
+    }
+
+    // Active (unended) session must survive both prune and delete_all.
+    let active_start = base_ts + 1000;
+    let active_sid = handle
+        .start_session(
+            "ActiveGame.exe",
+            None,
+            Some(9999),
+            active_start,
+            RenderApi::Vulkan,
+            false,
+        )
+        .expect("start active session");
+    handle
+        .push_sample(active_sid, make_sample(active_start * 1000, 1))
+        .expect("push active sample");
+    handle
+        .push_process_snapshot(active_sid, 250, "[]")
+        .expect("push active snap");
+    handle.flush().expect("flush active");
+
+    // prune_old_sessions(0) is a no-op.
+    assert_eq!(handle.prune_old_sessions(0).expect("prune 0"), 0);
+    assert_eq!(handle.storage_stats().expect("stats").session_count, 5);
+
+    // prune_old_sessions(2) removes the oldest 2 ended sessions (0, 1), keeps 2, 3 + active.
+    assert_eq!(handle.prune_old_sessions(2).expect("prune 2"), 2);
+    assert!(handle.get_session_detail(ended_ids[0]).expect("d0").is_none());
+    assert!(handle.get_session_detail(ended_ids[1]).expect("d1").is_none());
+    assert!(handle.get_session_detail(ended_ids[2]).expect("d2").is_some());
+    assert!(handle.get_session_detail(ended_ids[3]).expect("d3").is_some());
+    assert!(handle.get_session_detail(active_sid).expect("da").is_some());
+    assert_eq!(handle.process_snapshot_count(ended_ids[0]).expect("sn0"), 0);
+    assert_eq!(handle.process_snapshot_count(ended_ids[1]).expect("sn1"), 0);
+    assert_eq!(handle.process_snapshot_count(active_sid).expect("sna"), 1);
+
+    // delete_all_sessions removes remaining ended sessions (2, 3), keeps active session intact.
+    assert_eq!(handle.delete_all_sessions().expect("delete all ended"), 2);
+    assert!(handle.get_session_detail(ended_ids[2]).expect("d2").is_none());
+    assert!(handle.get_session_detail(ended_ids[3]).expect("d3").is_none());
+    assert!(handle.get_session_detail(active_sid).expect("da").is_some());
+    assert_eq!(handle.storage_stats().expect("stats").session_count, 1);
+
+    // Disk vacuum_and_checkpoint succeeds.
+    handle.vacuum_and_checkpoint().expect("disk vacuum");
+    handle.shutdown();
+
+    // Verify no orphan child rows remain in SQLite directly.
+    let conn = Connection::open(&db_path).expect("open raw sqlite");
+    let orphan_samples: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM samples WHERE session_id != ?1",
+            params![active_sid],
+            |r| r.get(0),
+        )
+        .expect("orphan samples");
+    let orphan_snaps: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM process_snapshots WHERE session_id != ?1",
+            params![active_sid],
+            |r| r.get(0),
+        )
+        .expect("orphan snaps");
+    assert_eq!(orphan_samples, 0);
+    assert_eq!(orphan_snaps, 0);
+
+    // In-memory StorageDb vacuum_and_checkpoint also succeeds safely.
+    let mut mem = StorageDb::open_in_memory().expect("open mem");
+    assert_eq!(mem.prune_old_sessions(0).expect("mem prune 0"), 0);
+    assert_eq!(mem.delete_all_sessions().expect("mem delete all"), 0);
+    mem.vacuum_and_checkpoint().expect("mem vacuum");
+}

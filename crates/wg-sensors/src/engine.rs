@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use chrono::Utc;
-use wg_core::config::{AppConfig, GameDetectionConfig};
+use wg_core::config::{AppConfig, GameDetectionConfig, SensorConfig};
 use wg_core::handle::{CancelSignal, HighResTimer};
-use wg_core::model::{ActiveSessionInfo, EtwStatus, FpsMetrics, MetricsSnapshot, PowerMode};
+use wg_core::model::{
+    ActiveSessionInfo, EtwStatus, FpsMetrics, MetricsSnapshot, PowerMode, WeatherInfo,
+};
 
 use crate::cpu::CpuCollector;
 use crate::diagnostics::SelfDiagnosticsCollector;
@@ -33,7 +35,31 @@ pub trait MetricSource: Send {
 
     /// Optional hook fired when `PowerMode` changes.
     fn on_mode_change(&mut self, _mode: PowerMode) {}
+
+    /// Optional hook fired when `SensorConfig` is updated at runtime without restarting.
+    fn update_sensor_config(&mut self, _cfg: &SensorConfig) {}
+
+    /// Optional hook fired when slow-sensor interval or idle-sleep settings change at runtime.
+    fn update_intervals(&mut self, _slow_interval: Duration, _idle_sleep_enabled: bool) {}
 }
+
+/// Scheduler sleep backend selected from `SensorConfig::audio_compat_timer_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerWaitMode {
+    HighResolution,
+    AudioCompatStandard,
+}
+
+/// Select the scheduler wait strategy without touching Win32 timer handles.
+pub fn timer_wait_mode(cfg: &SensorConfig) -> TimerWaitMode {
+    if cfg.audio_compat_timer_mode {
+        TimerWaitMode::AudioCompatStandard
+    } else {
+        TimerWaitMode::HighResolution
+    }
+}
+
+const DEBUG_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct SensorEngineConfig {
@@ -41,6 +67,7 @@ pub struct SensorEngineConfig {
     pub slow_sensor_interval: Duration,
     pub idle_sleep_enabled: bool,
     pub game_detection: GameDetectionConfig,
+    pub sensors: SensorConfig,
 }
 
 impl Default for SensorEngineConfig {
@@ -50,6 +77,7 @@ impl Default for SensorEngineConfig {
             slow_sensor_interval: Duration::from_secs(15),
             idle_sleep_enabled: true,
             game_detection: GameDetectionConfig::default(),
+            sensors: SensorConfig::default(),
         }
     }
 }
@@ -63,6 +91,7 @@ impl SensorEngineConfig {
             ),
             idle_sleep_enabled: cfg.general.idle_sleep_enabled,
             game_detection: cfg.game_detection.clone(),
+            sensors: cfg.sensors.clone(),
         }
     }
 }
@@ -119,17 +148,19 @@ fn effective_interval(
     }
 }
 
-/// Multi-rate native sensor scheduler backed by `std::thread`, `HighResTimer`, and `CancelSignal`.
+/// Multi-rate native sensor scheduler backed by `std::thread`, optional `HighResTimer`, and
+/// `CancelSignal` (switching to standard low-overhead waits when `audio_compat_timer_mode` is
+/// enabled).
 ///
 /// Readers access the latest `MetricsSnapshot` lock-free through `Arc<ArcSwap<MetricsSnapshot>>`.
 pub struct SensorEngine {
-    cfg: SensorEngineConfig,
+    cfg: Arc<ArcSwap<SensorEngineConfig>>,
     snapshot: Arc<ArcSwap<MetricsSnapshot>>,
     sources: Arc<Mutex<Vec<SourceSlot>>>,
     mouse_tracker: Arc<Mutex<MouseRateTracker>>,
     power_mode: Arc<AtomicU8>,
     stop_signal: Option<CancelSignal>,
-    wake_signal: Option<CancelSignal>,
+    wake_signal: Arc<Mutex<Option<CancelSignal>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -140,16 +171,18 @@ impl SensorEngine {
     /// as `--selftest sensors` to invoke [`Self::poll_once_sync`] directly.
     pub fn new(cfg: SensorEngineConfig) -> Self {
         let sources: Vec<Box<dyn MetricSource>> = vec![
-            Box::new(CpuCollector::new()),
-            Box::new(GpuCollector::new(
+            Box::new(CpuCollector::new_with_sensor_config(cfg.sensors.clone())),
+            Box::new(GpuCollector::new_with_sensor_config(
                 cfg.game_detection.clone(),
                 cfg.idle_sleep_enabled,
+                cfg.sensors.clone(),
             )),
             Box::new(MemoryCollector::new()),
             Box::new(NetworkCollector::new()),
-            Box::new(DiskCollector::new(
+            Box::new(DiskCollector::new_with_sensor_config(
                 cfg.slow_sensor_interval,
                 cfg.idle_sleep_enabled,
+                cfg.sensors.clone(),
             )),
             Box::new(SelfDiagnosticsCollector::new()),
         ];
@@ -170,13 +203,13 @@ impl SensorEngine {
             ..Default::default()
         };
         Self {
-            cfg,
+            cfg: Arc::new(ArcSwap::from_pointee(cfg)),
             snapshot: Arc::new(ArcSwap::from_pointee(initial)),
             sources: Arc::new(Mutex::new(slots)),
             mouse_tracker: Arc::new(Mutex::new(MouseRateTracker::new())),
             power_mode: Arc::new(AtomicU8::new(encode_power_mode(PowerMode::DesktopVisible))),
             stop_signal: None,
-            wake_signal: None,
+            wake_signal: Arc::new(Mutex::new(None)),
             worker: None,
         }
     }
@@ -186,11 +219,14 @@ impl SensorEngine {
         if self.worker.is_some() {
             return Ok(());
         }
-        let timer = HighResTimer::new()?;
+        let initial_timer = match timer_wait_mode(&self.cfg.load().sensors) {
+            TimerWaitMode::HighResolution => Some(HighResTimer::new()?),
+            TimerWaitMode::AudioCompatStandard => None,
+        };
         let stop_signal = CancelSignal::new()?;
         let wake_signal = CancelSignal::new()?;
 
-        let thread_cfg = self.cfg.clone();
+        let thread_cfg = Arc::clone(&self.cfg);
         let thread_snapshot = Arc::clone(&self.snapshot);
         let thread_sources = Arc::clone(&self.sources);
         let thread_mouse = Arc::clone(&self.mouse_tracker);
@@ -203,7 +239,7 @@ impl SensorEngine {
             .spawn(move || {
                 run_scheduler_loop(
                     thread_cfg,
-                    timer,
+                    initial_timer,
                     thread_stop,
                     thread_wake,
                     thread_mode,
@@ -214,9 +250,57 @@ impl SensorEngine {
             })?;
 
         self.stop_signal = Some(stop_signal);
-        self.wake_signal = Some(wake_signal);
+        if let Ok(mut guard) = self.wake_signal.lock() {
+            *guard = Some(wake_signal);
+        }
         self.worker = Some(handle);
         Ok(())
+    }
+
+    /// Load the active engine configuration lock-free.
+    pub fn config(&self) -> Arc<SensorEngineConfig> {
+        self.cfg.load_full()
+    }
+
+    /// Hot-update engine intervals and `SensorConfig` flags without restarting the worker thread.
+    ///
+    /// Notifies all registered sources, resets their due times, and immediately signals wakeup.
+    pub fn update_config(&self, cfg: SensorEngineConfig) {
+        let prev = self.cfg.load_full();
+        self.cfg.store(Arc::new(cfg.clone()));
+
+        if let Ok(mut slots) = self.sources.lock() {
+            for slot in slots.iter_mut() {
+                slot.source
+                    .update_intervals(cfg.slow_sensor_interval, cfg.idle_sleep_enabled);
+                slot.source.update_sensor_config(&cfg.sensors);
+                slot.next_due = None;
+            }
+        }
+
+        if cfg.sensors.disable_drive_scan {
+            self.snapshot.rcu(|cur| {
+                let mut next = (**cur).clone();
+                next.disks.clear();
+                next
+            });
+        }
+
+        if cfg.sensors.debug_mode || prev.sensors.debug_mode {
+            tracing::info!(
+                sample_interval_ms = cfg.sample_interval.as_millis() as u64,
+                slow_sensor_interval_secs = cfg.slow_sensor_interval.as_secs(),
+                idle_sleep_enabled = cfg.idle_sleep_enabled,
+                ?cfg.sensors,
+                "sensor engine config hot-updated"
+            );
+        }
+
+        if let Ok(guard) = self.wake_signal.lock() {
+            if let Some(wake) = guard.as_ref() {
+                wake.cancel();
+            }
+        }
     }
 
     /// Shared lock-free snapshot handle.
@@ -245,8 +329,10 @@ impl SensorEngine {
             next
         });
         if prev != mode {
-            if let Some(wake) = &self.wake_signal {
-                wake.cancel();
+            if let Ok(guard) = self.wake_signal.lock() {
+                if let Some(wake) = guard.as_ref() {
+                    wake.cancel();
+                }
             }
         }
     }
@@ -283,6 +369,15 @@ impl SensorEngine {
         });
     }
 
+    /// Merge updated weather information into the shared snapshot.
+    pub fn update_weather(&self, weather: Option<WeatherInfo>) {
+        self.snapshot.rcu(|cur| {
+            let mut next = (**cur).clone();
+            next.weather = weather.clone();
+            next
+        });
+    }
+
     /// Feed a passive `WM_INPUT` mouse timestamp into the engine's `MouseRateTracker`.
     pub fn record_mouse_input(&self) {
         if let Ok(mut tracker) = self.mouse_tracker.lock() {
@@ -294,13 +389,19 @@ impl SensorEngine {
     pub fn poll_once_sync(&self) -> MetricsSnapshot {
         let now = Instant::now();
         let mode = self.current_power_mode();
+        let cfg = self.cfg.load_full();
         let mut staged = (**self.snapshot.load()).clone();
 
         if let Ok(mut slots) = self.sources.lock() {
             for slot in slots.iter_mut() {
+                if slot.source.name() == "disk" && cfg.sensors.disable_drive_scan {
+                    staged.disks.clear();
+                    slot.next_due = None;
+                    continue;
+                }
                 slot.source.refresh(now, mode, &mut staged);
                 slot.next_due =
-                    effective_interval(slot.source.as_ref(), mode, &self.cfg).map(|d| now + d);
+                    effective_interval(slot.source.as_ref(), mode, &cfg).map(|d| now + d);
             }
         }
 
@@ -311,7 +412,8 @@ impl SensorEngine {
             .and_then(|mut t| t.polling_hz_if_active(now));
         let ts_ms = Utc::now().timestamp_millis();
 
-        let merged = self.snapshot.rcu(|cur| {
+        // `ArcSwap::rcu` returns the previous value; return the newly committed snapshot instead.
+        self.snapshot.rcu(|cur| {
             let mut next = (**cur).clone();
             next.timestamp_unix_ms = ts_ms;
             next.power_mode = mode;
@@ -326,7 +428,7 @@ impl SensorEngine {
             }
             next
         });
-        (*merged).clone()
+        (*self.snapshot.load_full()).clone()
     }
 
     /// Gracefully signal cancellation and join the collection thread.
@@ -334,14 +436,18 @@ impl SensorEngine {
         if let Some(stop) = &self.stop_signal {
             stop.cancel();
         }
-        if let Some(wake) = &self.wake_signal {
-            wake.cancel();
+        if let Ok(guard) = self.wake_signal.lock() {
+            if let Some(wake) = guard.as_ref() {
+                wake.cancel();
+            }
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
         self.stop_signal = None;
-        self.wake_signal = None;
+        if let Ok(mut guard) = self.wake_signal.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -353,8 +459,8 @@ impl Drop for SensorEngine {
 
 #[allow(clippy::too_many_arguments)]
 fn run_scheduler_loop(
-    cfg: SensorEngineConfig,
-    timer: HighResTimer,
+    cfg_swap: Arc<ArcSwap<SensorEngineConfig>>,
+    mut timer: Option<HighResTimer>,
     stop: CancelSignal,
     wake: CancelSignal,
     mode_atomic: Arc<AtomicU8>,
@@ -363,16 +469,18 @@ fn run_scheduler_loop(
     mouse_tracker: Arc<Mutex<MouseRateTracker>>,
 ) {
     let mut last_mode = decode_power_mode(mode_atomic.load(Ordering::Acquire));
+    let mut last_debug_log: Option<Instant> = None;
 
     loop {
         if stop.is_cancelled() {
             break;
         }
-        // Reset wake BEFORE reading mode and computing next_sleep so concurrent mode changes
-        // or stop requests can never be missed.
+        // Reset wake BEFORE reading config/mode and computing next_sleep so concurrent mode
+        // changes, config hot-updates, or stop requests can never be missed.
         wake.reset();
 
         let now = Instant::now();
+        let cfg = cfg_swap.load_full();
         let mode = decode_power_mode(mode_atomic.load(Ordering::Acquire));
         let mode_changed = mode != last_mode;
         if mode_changed {
@@ -412,16 +520,13 @@ fn run_scheduler_loop(
         }
 
         if refreshed_any {
-            let mouse_hz = mouse_tracker
-                .lock()
-                .ok()
-                .and_then(|mut t| {
-                    if t.has_received_events() {
-                        Some(t.polling_hz_if_active(now))
-                    } else {
-                        None
-                    }
-                });
+            let mouse_hz = mouse_tracker.lock().ok().and_then(|mut t| {
+                if t.has_received_events() {
+                    Some(t.polling_hz_if_active(now))
+                } else {
+                    None
+                }
+            });
             let ts_ms = Utc::now().timestamp_millis();
             snapshot.rcu(|cur| {
                 let mut next = (**cur).clone();
@@ -438,11 +543,34 @@ fn run_scheduler_loop(
                         _ => {}
                     }
                 }
+                if cfg.sensors.disable_drive_scan {
+                    next.disks.clear();
+                }
                 if let Some(hz_opt) = mouse_hz {
                     next.fps.mouse_polling_hz = hz_opt;
                 }
                 next
             });
+        }
+
+        let wait_mode = timer_wait_mode(&cfg.sensors);
+        if cfg.sensors.debug_mode
+            && last_debug_log
+                .is_none_or(|last| now.saturating_duration_since(last) >= DEBUG_LOG_INTERVAL)
+        {
+            last_debug_log = Some(now);
+            let snap = snapshot.load();
+            tracing::debug!(
+                ?mode,
+                ?wait_mode,
+                cpu_temp_c = ?snap.cpu.temp_c,
+                cpu_temp_source = %snap.cpu.temp_source,
+                pawnio_status = ?snap.cpu.pawnio_status,
+                gpu_count = snap.gpus.len(),
+                disk_count = snap.disks.len(),
+                has_weather = snap.weather.is_some(),
+                "sensor engine scheduler summary"
+            );
         }
 
         if stop.is_cancelled() {
@@ -452,6 +580,25 @@ fn run_scheduler_loop(
         let sleep_dur = next_earliest
             .map(|due| due.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|| Duration::from_secs(10));
-        let _ = timer.sleep_or_cancel(sleep_dur, &wake);
+
+        match wait_mode {
+            TimerWaitMode::AudioCompatStandard => {
+                // Immediately release any previously created high-resolution waitable timer handle.
+                if timer.take().is_some() && cfg.sensors.debug_mode {
+                    tracing::info!("released HighResTimer handle for audio_compat_timer_mode");
+                }
+                let _ = wake.wait_timeout(sleep_dur);
+            }
+            TimerWaitMode::HighResolution => {
+                if timer.is_none() {
+                    timer = HighResTimer::new().ok();
+                }
+                if let Some(t) = timer.as_ref() {
+                    let _ = t.sleep_or_cancel(sleep_dur, &wake);
+                } else {
+                    let _ = wake.wait_timeout(sleep_dur);
+                }
+            }
+        }
     }
 }

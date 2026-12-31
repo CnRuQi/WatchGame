@@ -1,6 +1,7 @@
 # Build artifacts
 /target/
 /dist/
+logs/
 *.exe
 *.zip
 *.stale.*
@@ -8,6 +9,9 @@
 *.db*
 __pycache__/
 *.pyc
+
+# LGPL-2.1 PawnIO.Modules binaries (fetched & SHA-256 verified at package time)
+modules/*.bin
 
 # Packaged release outputs and staging directories
 dist/*.exe

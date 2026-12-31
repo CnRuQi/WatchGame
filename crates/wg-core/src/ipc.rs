@@ -6,8 +6,8 @@ use thiserror::Error;
 
 use crate::config::AppConfig;
 use crate::model::{
-    ActiveSessionInfo, ExportFormat, MetricsSnapshot, ProcessEntry, SessionDetail, SessionSummary,
-    StorageStats, UpdateStateSnapshot,
+    ActiveSessionInfo, CacheCleanupResult, CacheSummary, ExportFormat, MetricsSnapshot,
+    ProcessEntry, SessionDetail, SessionSummary, StorageStats, UpdateStateSnapshot,
 };
 
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\WatchGame_IPC_v1";
@@ -40,6 +40,7 @@ pub enum IpcRequest {
     SetOverlayLocked(bool),
     ResetFpsLows,
     SetProcessScanActive(bool),
+    SetStatsPolling(bool),
     GetTopProcesses,
     ListSessions {
         limit: usize,
@@ -66,6 +67,19 @@ pub enum IpcRequest {
     DownloadUpdate,
     CancelUpdateDownload,
     ApplyDownloadedUpdate,
+    PinTargetProcess {
+        pid: u32,
+        exe_name: String,
+        exe_path: Option<String>,
+    },
+    UnpinTargetProcess,
+    GetCacheSummary,
+    CleanupCache {
+        clear_logs: bool,
+        vacuum_db: bool,
+        clear_history: bool,
+        prune_keep_latest: Option<u32>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -89,6 +103,8 @@ pub enum IpcResponse {
     },
     SessionStarted(ActiveSessionInfo),
     StorageStats(StorageStats),
+    CacheSummary(CacheSummary),
+    CacheCleanup(CacheCleanupResult),
     UpdateState(UpdateStateSnapshot),
     Error(String),
 }

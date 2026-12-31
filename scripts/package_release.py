@@ -6,6 +6,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+from package_installer import ensure_pawnio_modules
+
 
 GITHUB_REPO = "CnRuQi/WatchGame"
 
@@ -59,6 +61,12 @@ def main() -> int:
             f"[ERROR] 未找到完整便携目录 {portable_dir}（需含 WatchGame.exe 与 portable.flag），请先运行 scripts/package_installer.py",
             file=sys.stderr,
         )
+        return 1
+
+    try:
+        ensure_pawnio_modules(portable_dir / "modules")
+    except Exception as exc:
+        print(f"[ERROR] PawnIO.Modules 准备失败: {exc}", file=sys.stderr)
         return 1
 
     zip_name = f"WatchGame-{tag_name}-windows-x64.zip"

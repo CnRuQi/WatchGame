@@ -3,23 +3,27 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use libloading::Library;
-use wg_core::config::GameDetectionConfig;
+use wg_core::config::{GameDetectionConfig, SensorConfig};
 use wg_core::model::{GpuMetrics, GpuVendor, MetricsSnapshot, PowerMode};
 use windows::core::Interface;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 
 use crate::engine::MetricSource;
 
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+const DEBUG_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 // NVML constants
 const NVML_SUCCESS: i32 = 0;
 const NVML_TEMPERATURE_GPU: u32 = 0;
 const NVML_CLOCK_GRAPHICS: u32 = 0;
 const NVML_CLOCK_MEM: u32 = 2;
+const NVML_FI_DEV_POWER_AVERAGE: u32 = 185;
+const NVML_FI_DEV_POWER_INSTANT: u32 = 186;
+const NVML_VALUE_TYPE_UNSIGNED_INT: u32 = 1;
 
 // NVAPI public interface IDs
 const NVAPI_OK: i32 = 0;
@@ -28,10 +32,13 @@ const NVAPI_ID_UNLOAD: u32 = 0xD22B_DD7E;
 const NVAPI_ID_ENUM_PHYSICAL_GPUS: u32 = 0xE5AC_921F;
 const NVAPI_ID_GPU_GET_FULL_NAME: u32 = 0xCEEE_8E9F;
 const NVAPI_ID_GPU_GET_THERMAL_SETTINGS: u32 = 0xE364_0A56;
+const NVAPI_ID_GPU_GET_THERMAL_SENSORS: u32 = 0x65FE_3AAD;
 const NVAPI_ID_GPU_GET_ALL_CLOCK_FREQUENCIES: u32 = 0xDCB6_16C3;
 const NVAPI_ID_GPU_GET_TACH_READING: u32 = 0x5F60_8315;
 const NVAPI_MAX_PHYSICAL_GPUS: usize = 64;
 const NVAPI_MAX_THERMAL_SENSORS: usize = 3;
+const NVAPI_THERMAL_SENSOR_RESERVED_COUNT: usize = 8;
+const NVAPI_THERMAL_SENSOR_TEMPERATURE_COUNT: usize = 32;
 const NVAPI_MAX_PUBLIC_CLOCKS: usize = 32;
 const NVAPI_THERMAL_TARGET_ALL: i32 = 15;
 const NVAPI_CLOCK_DOMAIN_GRAPHICS: usize = 0;
@@ -196,6 +203,9 @@ pub fn build_gpu_metrics_from_raw(raw: &[RawGpuAdapter], cfg: &GameDetectionConf
             clock_mhz: None,
             mem_clock_mhz: None,
             power_w: None,
+            power_instant_w: None,
+            power_avg_w: None,
+            power_limit_w: None,
             fan_pct: None,
             fan_rpm: None,
             vram_used_mb: item.vram_used_mb,
@@ -212,11 +222,27 @@ fn utf16_z_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }
 
+type CreateDxgiFactory1Fn = unsafe extern "system" fn(
+    *const windows::core::GUID,
+    *mut *mut c_void,
+) -> windows::core::HRESULT;
+
 pub(crate) fn enumerate_dxgi_adapters() -> Vec<RawGpuAdapter> {
-    let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
-        Ok(f) => f,
+    // Load dxgi.dll dynamically so NVML + lightweight nvapi64 never import dxgi.dll at startup.
+    let lib = match unsafe { Library::new("dxgi.dll") } {
+        Ok(l) => l,
         Err(_) => return Vec::new(),
     };
+    let create_factory = match unsafe { lib.get::<CreateDxgiFactory1Fn>(b"CreateDXGIFactory1\0") } {
+        Ok(sym) => *sym,
+        Err(_) => return Vec::new(),
+    };
+    let mut raw_factory: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe { create_factory(&IDXGIFactory1::IID, &mut raw_factory) };
+    if hr.is_err() || raw_factory.is_null() {
+        return Vec::new();
+    }
+    let factory: IDXGIFactory1 = unsafe { IDXGIFactory1::from_raw(raw_factory) };
 
     let mut adapters = Vec::new();
     let mut index = 0u32;
@@ -277,6 +303,38 @@ struct NvmlMemory {
     used: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvmlFieldValue {
+    field_id: u32,
+    scope_id: u32,
+    timestamp: i64,
+    latency_usec: i64,
+    value_type: u32,
+    nvml_return: i32,
+    value: u64,
+}
+
+fn decode_nvml_power_field_w(fv: &NvmlFieldValue) -> Option<f32> {
+    if fv.nvml_return != NVML_SUCCESS || fv.value_type != NVML_VALUE_TYPE_UNSIGNED_INT {
+        return None;
+    }
+    let mw = fv.value as u32;
+    (mw > 0 && mw < 2_000_000).then_some(mw as f32 / 1000.0)
+}
+
+fn select_primary_gpu_power_w(
+    instant_w: Option<f32>,
+    avg_w: Option<f32>,
+    prefer_instant: bool,
+) -> Option<f32> {
+    if prefer_instant {
+        instant_w.or(avg_w)
+    } else {
+        avg_w.or(instant_w)
+    }
+}
+
 type NvmlInitFn = unsafe extern "system" fn() -> i32;
 type NvmlShutdownFn = unsafe extern "system" fn() -> i32;
 type NvmlDeviceGetCountFn = unsafe extern "system" fn(*mut u32) -> i32;
@@ -286,6 +344,9 @@ type NvmlDeviceGetUtilizationRatesFn = unsafe extern "system" fn(usize, *mut Nvm
 type NvmlDeviceGetTemperatureFn = unsafe extern "system" fn(usize, u32, *mut u32) -> i32;
 type NvmlDeviceGetClockInfoFn = unsafe extern "system" fn(usize, u32, *mut u32) -> i32;
 type NvmlDeviceGetPowerUsageFn = unsafe extern "system" fn(usize, *mut u32) -> i32;
+type NvmlDeviceGetFieldValuesFn =
+    unsafe extern "system" fn(usize, i32, *mut NvmlFieldValue) -> i32;
+type NvmlDeviceGetPowerLimitFn = unsafe extern "system" fn(usize, *mut u32) -> i32;
 type NvmlDeviceGetMemoryInfoFn = unsafe extern "system" fn(usize, *mut NvmlMemory) -> i32;
 type NvmlDeviceGetFanSpeedFn = unsafe extern "system" fn(usize, *mut u32) -> i32;
 
@@ -301,6 +362,9 @@ pub struct NvmlProvider {
     get_temp: Option<NvmlDeviceGetTemperatureFn>,
     get_clock: Option<NvmlDeviceGetClockInfoFn>,
     get_power: Option<NvmlDeviceGetPowerUsageFn>,
+    get_field_values: Option<NvmlDeviceGetFieldValuesFn>,
+    get_enforced_power_limit: Option<NvmlDeviceGetPowerLimitFn>,
+    get_power_limit: Option<NvmlDeviceGetPowerLimitFn>,
     get_memory: Option<NvmlDeviceGetMemoryInfoFn>,
     get_fan: Option<NvmlDeviceGetFanSpeedFn>,
     devices: Vec<NvmlDevice>,
@@ -370,6 +434,21 @@ impl NvmlProvider {
                 .ok()
                 .map(|s| *s)
         };
+        let get_field_values = unsafe {
+            lib.get::<NvmlDeviceGetFieldValuesFn>(b"nvmlDeviceGetFieldValues\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let get_enforced_power_limit = unsafe {
+            lib.get::<NvmlDeviceGetPowerLimitFn>(b"nvmlDeviceGetEnforcedPowerLimit\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let get_power_limit = unsafe {
+            lib.get::<NvmlDeviceGetPowerLimitFn>(b"nvmlDeviceGetPowerManagementLimit\0")
+                .ok()
+                .map(|s| *s)
+        };
         let get_memory = unsafe {
             lib.get::<NvmlDeviceGetMemoryInfoFn>(b"nvmlDeviceGetMemoryInfo\0")
                 .ok()
@@ -423,6 +502,9 @@ impl NvmlProvider {
             get_temp,
             get_clock,
             get_power,
+            get_field_values,
+            get_enforced_power_limit,
+            get_power_limit,
             get_memory,
             get_fan,
             devices,
@@ -434,10 +516,18 @@ impl NvmlProvider {
     /// Returns only non-virtual devices for which at least one NVML metric succeeded so callers
     /// can cleanly fall back to DXGI if NVML returns no usable data.
     pub fn sample_devices(&self) -> Vec<GpuMetrics> {
-        self.sample_devices_with_config(&GameDetectionConfig::default())
+        self.sample_devices_with_options(&GameDetectionConfig::default(), true)
     }
 
     pub fn sample_devices_with_config(&self, cfg: &GameDetectionConfig) -> Vec<GpuMetrics> {
+        self.sample_devices_with_options(cfg, true)
+    }
+
+    pub fn sample_devices_with_options(
+        &self,
+        cfg: &GameDetectionConfig,
+        prefer_instant_power: bool,
+    ) -> Vec<GpuMetrics> {
         let mut out = Vec::new();
         for dev in &self.devices {
             if !dev.name.is_empty() && cfg.is_virtual_adapter_name(&dev.name) {
@@ -456,7 +546,7 @@ impl NvmlProvider {
                 backend: "NVML".to_string(),
                 ..Default::default()
             };
-            if self.populate_metrics(dev, &mut gpu) {
+            if self.populate_metrics(dev, &mut gpu, prefer_instant_power) {
                 out.push(gpu);
             }
         }
@@ -468,7 +558,12 @@ impl NvmlProvider {
         out
     }
 
-    fn populate_metrics(&self, dev: &NvmlDevice, gpu: &mut GpuMetrics) -> bool {
+    fn populate_metrics(
+        &self,
+        dev: &NvmlDevice,
+        gpu: &mut GpuMetrics,
+        prefer_instant_power: bool,
+    ) -> bool {
         let mut touched = false;
 
         if let Some(f) = self.get_util {
@@ -504,12 +599,51 @@ impl NvmlProvider {
                 touched = true;
             }
         }
-        if let Some(f) = self.get_power {
-            let mut mw: u32 = 0;
-            if unsafe { f(dev.handle, &mut mw) } == NVML_SUCCESS && mw > 0 {
-                gpu.power_w = Some(mw as f32 / 1000.0);
-                touched = true;
+
+        let mut avg_power_w = None;
+        let mut instant_power_w = None;
+        if let Some(f) = self.get_field_values {
+            let mut values = [
+                NvmlFieldValue {
+                    field_id: NVML_FI_DEV_POWER_AVERAGE,
+                    ..Default::default()
+                },
+                NvmlFieldValue {
+                    field_id: NVML_FI_DEV_POWER_INSTANT,
+                    ..Default::default()
+                },
+            ];
+            if unsafe { f(dev.handle, values.len() as i32, values.as_mut_ptr()) } == NVML_SUCCESS {
+                avg_power_w = decode_nvml_power_field_w(&values[0]);
+                instant_power_w = decode_nvml_power_field_w(&values[1]);
             }
+        }
+        if avg_power_w.is_none() {
+            if let Some(f) = self.get_power {
+                let mut mw: u32 = 0;
+                if unsafe { f(dev.handle, &mut mw) } == NVML_SUCCESS && mw > 0 && mw < 2_000_000 {
+                    avg_power_w = Some(mw as f32 / 1000.0);
+                }
+            }
+        }
+        if avg_power_w.is_some() || instant_power_w.is_some() {
+            gpu.power_avg_w = avg_power_w;
+            gpu.power_instant_w = instant_power_w;
+            gpu.power_w =
+                select_primary_gpu_power_w(instant_power_w, avg_power_w, prefer_instant_power);
+            touched = true;
+        }
+
+        let mut limit_mw: u32 = 0;
+        let got_limit = self
+            .get_enforced_power_limit
+            .is_some_and(|f| unsafe { f(dev.handle, &mut limit_mw) } == NVML_SUCCESS && limit_mw > 0)
+            || self
+                .get_power_limit
+                .is_some_and(|f| unsafe { f(dev.handle, &mut limit_mw) } == NVML_SUCCESS && limit_mw > 0);
+        if got_limit && limit_mw < 2_000_000 {
+            gpu.power_limit_w = Some(limit_mw as f32 / 1000.0);
+            touched = true;
         }
         if let Some(f) = self.get_memory {
             let mut mem = NvmlMemory::default();
@@ -551,6 +685,27 @@ impl NvmlProvider {
         }
         None
     }
+
+    pub fn enrich_with_power_pref(
+        &mut self,
+        adapters: &mut [GpuMetrics],
+        prefer_instant_power: bool,
+    ) {
+        let nvidia_count = adapters
+            .iter()
+            .filter(|g| g.vendor == GpuVendor::Nvidia)
+            .count();
+
+        for gpu in adapters.iter_mut() {
+            if gpu.vendor != GpuVendor::Nvidia {
+                continue;
+            }
+            let Some(dev) = self.find_device(&gpu.name, nvidia_count) else {
+                continue;
+            };
+            let _ = self.populate_metrics(dev, gpu, prefer_instant_power);
+        }
+    }
 }
 
 impl Drop for NvmlProvider {
@@ -569,20 +724,7 @@ impl GpuProvider for NvmlProvider {
     }
 
     fn enrich(&mut self, adapters: &mut [GpuMetrics]) {
-        let nvidia_count = adapters
-            .iter()
-            .filter(|g| g.vendor == GpuVendor::Nvidia)
-            .count();
-
-        for gpu in adapters.iter_mut() {
-            if gpu.vendor != GpuVendor::Nvidia {
-                continue;
-            }
-            let Some(dev) = self.find_device(&gpu.name, nvidia_count) else {
-                continue;
-            };
-            let _ = self.populate_metrics(dev, gpu);
-        }
+        self.enrich_with_power_pref(adapters, true);
     }
     fn physical_device_count(&self, vendor: GpuVendor, name: &str) -> Option<usize> {
         if vendor != GpuVendor::Nvidia {
@@ -638,6 +780,49 @@ impl Default for NvGpuThermalSettingsV2 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct NvGpuThermalSensorsV2 {
+    version: u32,
+    mask: u32,
+    reserved: [i32; NVAPI_THERMAL_SENSOR_RESERVED_COUNT],
+    temperatures: [i32; NVAPI_THERMAL_SENSOR_TEMPERATURE_COUNT],
+}
+
+impl NvGpuThermalSensorsV2 {
+    fn with_mask(mask: u32) -> Self {
+        Self {
+            version: (size_of::<Self>() as u32) | (2 << 16),
+            mask,
+            reserved: [0; NVAPI_THERMAL_SENSOR_RESERVED_COUNT],
+            temperatures: [0; NVAPI_THERMAL_SENSOR_TEMPERATURE_COUNT],
+        }
+    }
+}
+
+impl Default for NvGpuThermalSensorsV2 {
+    fn default() -> Self {
+        Self::with_mask(0)
+    }
+}
+
+fn is_blackwell_gpu(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("RTX 50") || upper.contains("BLACKWELL")
+}
+
+fn decode_nvapi_hotspot_c(sensors: &NvGpuThermalSensorsV2, gpu_name: &str) -> Option<f32> {
+    if is_blackwell_gpu(gpu_name) {
+        return None;
+    }
+    let raw = sensors.temperatures[1];
+    if raw <= 0 {
+        return None;
+    }
+    let temp_c = raw as f32 / 256.0;
+    (temp_c.is_finite() && (1.0..=140.0).contains(&temp_c)).then_some(temp_c)
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NvGpuClockDomain {
     flags: u32,
@@ -669,6 +854,8 @@ type NvApiEnumPhysicalGpusFn = unsafe extern "system" fn(*mut usize, *mut u32) -
 type NvApiGpuGetFullNameFn = unsafe extern "system" fn(usize, *mut c_char) -> i32;
 type NvApiGpuGetThermalSettingsFn =
     unsafe extern "system" fn(usize, u32, *mut NvGpuThermalSettingsV2) -> i32;
+type NvApiGpuGetThermalSensorsFn =
+    unsafe extern "system" fn(usize, *mut NvGpuThermalSensorsV2) -> i32;
 type NvApiGpuGetAllClockFrequenciesFn =
     unsafe extern "system" fn(usize, *mut NvGpuClockFrequenciesV2) -> i32;
 type NvApiGpuGetTachReadingFn = unsafe extern "system" fn(usize, *mut u32) -> i32;
@@ -676,12 +863,14 @@ type NvApiGpuGetTachReadingFn = unsafe extern "system" fn(usize, *mut u32) -> i3
 struct NvapiDevice {
     handle: usize,
     name: String,
+    thermal_sensors_mask: u32,
 }
 
 pub struct NvapiProvider {
     _lib: Library,
     unload_fn: Option<NvApiUnloadFn>,
     get_thermal: Option<NvApiGpuGetThermalSettingsFn>,
+    get_thermal_sensors: Option<NvApiGpuGetThermalSensorsFn>,
     get_clocks: Option<NvApiGpuGetAllClockFrequenciesFn>,
     get_tach: Option<NvApiGpuGetTachReadingFn>,
     devices: Vec<NvapiDevice>,
@@ -716,6 +905,8 @@ impl NvapiProvider {
             resolve_nvapi_fn(query_iface, NVAPI_ID_GPU_GET_FULL_NAME);
         let get_thermal: Option<NvApiGpuGetThermalSettingsFn> =
             resolve_nvapi_fn(query_iface, NVAPI_ID_GPU_GET_THERMAL_SETTINGS);
+        let get_thermal_sensors: Option<NvApiGpuGetThermalSensorsFn> =
+            resolve_nvapi_fn(query_iface, NVAPI_ID_GPU_GET_THERMAL_SENSORS);
         let get_clocks: Option<NvApiGpuGetAllClockFrequenciesFn> =
             resolve_nvapi_fn(query_iface, NVAPI_ID_GPU_GET_ALL_CLOCK_FREQUENCIES);
         let get_tach: Option<NvApiGpuGetTachReadingFn> =
@@ -740,7 +931,13 @@ impl NvapiProvider {
                                 .to_string();
                         }
                     }
-                    devices.push(NvapiDevice { handle, name });
+                    let thermal_sensors_mask =
+                        get_thermal_sensors.map_or(0, |f| probe_thermal_sensors_mask(f, handle));
+                    devices.push(NvapiDevice {
+                        handle,
+                        name,
+                        thermal_sensors_mask,
+                    });
                 }
             }
         }
@@ -758,10 +955,43 @@ impl NvapiProvider {
             _lib: lib,
             unload_fn,
             get_thermal,
+            get_thermal_sensors,
             get_clocks,
             get_tach,
             devices,
         })
+    }
+
+    /// Lightweight hotspot-only enrichment used on the NVML-first fast path.
+    ///
+    /// Calls only `NvAPI_GPU_GetThermalSensors (0x65FE3AAD)` without touching DXGI/D3D11 or
+    /// overwriting the primary `backend` label.
+    pub fn enrich_hotspot_only(&mut self, adapters: &mut [GpuMetrics]) {
+        let Some(get_sensors) = self.get_thermal_sensors else {
+            return;
+        };
+        let nvidia_count = adapters
+            .iter()
+            .filter(|g| g.vendor == GpuVendor::Nvidia)
+            .count();
+
+        for gpu in adapters.iter_mut() {
+            if gpu.vendor != GpuVendor::Nvidia || gpu.hotspot_temp_c.is_some() {
+                continue;
+            }
+            let Some(dev) = self.find_device(&gpu.name, nvidia_count) else {
+                continue;
+            };
+            if dev.thermal_sensors_mask == 0 || is_blackwell_gpu(&gpu.name) {
+                continue;
+            }
+            let mut sensors = NvGpuThermalSensorsV2::with_mask(dev.thermal_sensors_mask);
+            if unsafe { get_sensors(dev.handle, &mut sensors) } == NVAPI_OK {
+                if let Some(hotspot) = decode_nvapi_hotspot_c(&sensors, &gpu.name) {
+                    gpu.hotspot_temp_c = Some(hotspot);
+                }
+            }
+        }
     }
 
     fn find_device(&self, adapter_name: &str, nvidia_count: usize) -> Option<&NvapiDevice> {
@@ -791,6 +1021,20 @@ fn resolve_nvapi_fn<T: Copy>(query: NvApiQueryInterfaceFn, id: u32) -> Option<T>
     } else {
         Some(unsafe { transmute_nvapi(ptr) })
     }
+}
+
+fn probe_thermal_sensors_mask(get_sensors: NvApiGpuGetThermalSensorsFn, handle: usize) -> u32 {
+    let mut best_mask = 0u32;
+    for bit in 0..32u32 {
+        let test_mask = 1u32 << bit;
+        let mut sensors = NvGpuThermalSensorsV2::with_mask(test_mask);
+        if unsafe { get_sensors(handle, &mut sensors) } == NVAPI_OK {
+            best_mask |= test_mask;
+        } else {
+            break;
+        }
+    }
+    best_mask
 }
 
 impl Drop for NvapiProvider {
@@ -839,6 +1083,18 @@ impl GpuProvider for NvapiProvider {
                                 supplemented = true;
                                 break;
                             }
+                        }
+                    }
+                }
+            }
+
+            if gpu.hotspot_temp_c.is_none() && dev.thermal_sensors_mask != 0 && !is_blackwell_gpu(&gpu.name) {
+                if let Some(f) = self.get_thermal_sensors {
+                    let mut sensors = NvGpuThermalSensorsV2::with_mask(dev.thermal_sensors_mask);
+                    if unsafe { f(dev.handle, &mut sensors) } == NVAPI_OK {
+                        if let Some(hotspot) = decode_nvapi_hotspot_c(&sensors, &gpu.name) {
+                            gpu.hotspot_temp_c = Some(hotspot);
+                            supplemented = true;
                         }
                     }
                 }
@@ -941,27 +1197,78 @@ where
     dxgi_fallback()
 }
 
-/// NVML-first GPU collector to avoid eagerly loading `nvapi64.dll` and DXGI/D3D driver stacks.
+/// NVML-first GPU collector avoiding `CreateDXGIFactory1` and full D3D driver stacks.
 ///
-/// Only falls back to `CreateDXGIFactory1` and lazy-loaded `nvapi64.dll` when NVML is unavailable
-/// or yields zero usable physical GPUs (e.g., AMD/Intel-only machines).
+/// On NVIDIA GPUs, optionally loads lightweight `nvapi64.dll` strictly to call
+/// `NvAPI_GPU_GetThermalSensors (0x65FE3AAD)` for Hotspot temperature when
+/// `SensorConfig::effective_gpu_ext_sensors_enabled()` is `true`. Only falls back to
+/// `CreateDXGIFactory1` when NVML is unavailable or yields zero usable physical GPUs.
 pub struct GpuCollector {
     game_detection: GameDetectionConfig,
-    idle_sleep_enabled: bool,
+    _idle_sleep_enabled: bool,
+    sensor_config: SensorConfig,
     nvml: Option<NvmlProvider>,
     nvapi_load_attempted: bool,
     nvapi: Option<NvapiProvider>,
+    last_debug_log: Option<Instant>,
 }
 
 impl GpuCollector {
     pub fn new(game_detection: GameDetectionConfig, idle_sleep_enabled: bool) -> Self {
+        Self::new_with_sensor_config(game_detection, idle_sleep_enabled, SensorConfig::default())
+    }
+
+    pub fn new_with_sensor_config(
+        game_detection: GameDetectionConfig,
+        idle_sleep_enabled: bool,
+        sensor_config: SensorConfig,
+    ) -> Self {
         let nvml = NvmlProvider::try_load();
         Self {
             game_detection,
-            idle_sleep_enabled,
+            _idle_sleep_enabled: idle_sleep_enabled,
+            sensor_config,
             nvml,
             nvapi_load_attempted: false,
             nvapi: None,
+            last_debug_log: None,
+        }
+    }
+
+    pub fn sensor_config(&self) -> &SensorConfig {
+        &self.sensor_config
+    }
+
+    /// Apply updated `SensorConfig` flags immediately (unloading `nvapi64` when extended GPU
+    /// sensors are disabled).
+    pub fn apply_sensor_config(&mut self, cfg: &SensorConfig) {
+        let prev_ext = self.sensor_config.effective_gpu_ext_sensors_enabled();
+        let prev_instant = self.sensor_config.prefer_instant_gpu_power;
+        let prev_debug = self.sensor_config.debug_mode;
+        self.sensor_config = cfg.clone();
+
+        let ext_enabled = cfg.effective_gpu_ext_sensors_enabled();
+        if !ext_enabled {
+            let released = self.nvapi.take().is_some();
+            self.nvapi_load_attempted = false;
+            if released || prev_ext || cfg.debug_mode || prev_debug {
+                tracing::info!(
+                    released_nvapi = released,
+                    "GPU extended sensors (NVAPI hotspot) disabled by configuration"
+                );
+            }
+        } else if !prev_ext {
+            self.nvapi_load_attempted = false;
+            if cfg.debug_mode || prev_debug {
+                tracing::info!("GPU extended sensors (NVAPI hotspot) enabled by configuration");
+            }
+        }
+
+        if prev_instant != cfg.prefer_instant_gpu_power && (cfg.debug_mode || prev_debug) {
+            tracing::info!(
+                prefer_instant_gpu_power = cfg.prefer_instant_gpu_power,
+                "GPU primary power reporting mode updated"
+            );
         }
     }
 
@@ -977,10 +1284,18 @@ impl GpuCollector {
     }
 
     pub fn sample(&mut self) -> Vec<GpuMetrics> {
+        let now = Instant::now();
+        let prefer_instant_power = self.sensor_config.prefer_instant_gpu_power;
+        let ext_sensors_enabled = self.sensor_config.effective_gpu_ext_sensors_enabled();
+
+        if !ext_sensors_enabled && self.nvapi.take().is_some() {
+            self.nvapi_load_attempted = false;
+        }
+
         let nvml_direct = self
             .nvml
             .as_ref()
-            .map(|p| p.sample_devices_with_config(&self.game_detection))
+            .map(|p| p.sample_devices_with_options(&self.game_detection, prefer_instant_power))
             .unwrap_or_default();
 
         let game_detection = &self.game_detection;
@@ -988,7 +1303,9 @@ impl GpuCollector {
         let nvapi_load_attempted = &mut self.nvapi_load_attempted;
         let nvapi = &mut self.nvapi;
 
-        select_nvml_first(nvml_direct, game_detection, || {
+        let mut used_nvml_fast_path = true;
+        let mut gpus = select_nvml_first(nvml_direct, game_detection, || {
+            used_nvml_fast_path = false;
             let raw = enumerate_dxgi_adapters();
             let marked = build_gpu_metrics_from_raw(&raw, game_detection);
             let mut real = filter_real_gpus_with_limit(&marked, |vendor, name| {
@@ -997,10 +1314,10 @@ impl GpuCollector {
             });
 
             if let Some(p) = nvml.as_mut() {
-                p.enrich(&mut real);
+                p.enrich_with_power_pref(&mut real, prefer_instant_power);
             }
 
-            if real.iter().any(|g| g.vendor == GpuVendor::Nvidia) {
+            if ext_sensors_enabled && real.iter().any(|g| g.vendor == GpuVendor::Nvidia) {
                 if !*nvapi_load_attempted {
                     *nvapi_load_attempted = true;
                     *nvapi = NvapiProvider::try_load();
@@ -1010,7 +1327,42 @@ impl GpuCollector {
                 }
             }
             real
-        })
+        });
+
+        if used_nvml_fast_path
+            && ext_sensors_enabled
+            && gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia)
+        {
+            if !*nvapi_load_attempted {
+                *nvapi_load_attempted = true;
+                *nvapi = NvapiProvider::try_load();
+            }
+            if let Some(p) = nvapi.as_mut() {
+                p.enrich_hotspot_only(&mut gpus);
+            }
+        }
+
+        if self.sensor_config.debug_mode
+            && self
+                .last_debug_log
+                .is_none_or(|last| now.saturating_duration_since(last) >= DEBUG_LOG_INTERVAL)
+        {
+            self.last_debug_log = Some(now);
+            let primary = gpus.first();
+            tracing::debug!(
+                gpu_count = gpus.len(),
+                nvml_fast_path = used_nvml_fast_path,
+                ext_sensors_enabled,
+                prefer_instant_power,
+                nvapi_loaded = self.nvapi.is_some(),
+                primary_backend = primary.map(|g| g.backend.as_str()).unwrap_or("none"),
+                primary_power_w = ?primary.and_then(|g| g.power_w),
+                primary_hotspot_c = ?primary.and_then(|g| g.hotspot_temp_c),
+                "gpu sensor debug summary"
+            );
+        }
+
+        gpus
     }
 }
 
@@ -1022,18 +1374,16 @@ impl MetricSource for GpuCollector {
     fn min_interval(&self, mode: PowerMode) -> Option<Duration> {
         match mode {
             PowerMode::DesktopVisible | PowerMode::InGameOverlay => Some(Duration::ZERO),
-            PowerMode::TrayIdle => {
-                if self.idle_sleep_enabled {
-                    None
-                } else {
-                    Some(Duration::from_secs(5))
-                }
-            }
+            PowerMode::TrayIdle => Some(Duration::from_secs(5)),
         }
     }
 
     fn refresh(&mut self, _now: Instant, _mode: PowerMode, snapshot: &mut MetricsSnapshot) {
         snapshot.gpus = self.sample();
+    }
+
+    fn update_sensor_config(&mut self, cfg: &SensorConfig) {
+        self.apply_sensor_config(cfg);
     }
 }
 
@@ -1235,5 +1585,67 @@ mod tests {
     fn nvapi_struct_sizes_match_spec() {
         assert_eq!(size_of::<NvGpuThermalSettingsV2>(), 68);
         assert_eq!(size_of::<NvGpuClockFrequenciesV2>(), 264);
+    }
+
+    #[test]
+    fn nvml_field_value_and_nvapi_thermal_sensors_abi() {
+        assert_eq!(size_of::<NvmlFieldValue>(), 40);
+        assert_eq!(std::mem::offset_of!(NvmlFieldValue, field_id), 0);
+        assert_eq!(std::mem::offset_of!(NvmlFieldValue, scope_id), 4);
+        assert_eq!(std::mem::offset_of!(NvmlFieldValue, timestamp), 8);
+        assert_eq!(std::mem::offset_of!(NvmlFieldValue, latency_usec), 16);
+        assert_eq!(std::mem::offset_of!(NvmlFieldValue, value_type), 24);
+        assert_eq!(std::mem::offset_of!(NvmlFieldValue, nvml_return), 28);
+        assert_eq!(std::mem::offset_of!(NvmlFieldValue, value), 32);
+
+        assert_eq!(size_of::<NvGpuThermalSensorsV2>(), 168);
+        let sensors = NvGpuThermalSensorsV2::with_mask(0x1ff);
+        assert_eq!(sensors.version, 168 | (2 << 16));
+        assert_eq!(sensors.mask, 0x1ff);
+
+        let fv_ok = NvmlFieldValue {
+            field_id: NVML_FI_DEV_POWER_INSTANT,
+            value_type: NVML_VALUE_TYPE_UNSIGNED_INT,
+            nvml_return: NVML_SUCCESS,
+            value: 79_250,
+            ..Default::default()
+        };
+        assert_eq!(decode_nvml_power_field_w(&fv_ok), Some(79.25));
+        assert_eq!(
+            select_primary_gpu_power_w(Some(79.25), Some(40.0), true),
+            Some(79.25)
+        );
+        assert_eq!(
+            select_primary_gpu_power_w(Some(79.25), Some(40.0), false),
+            Some(40.0)
+        );
+        assert_eq!(
+            select_primary_gpu_power_w(None, Some(40.0), true),
+            Some(40.0)
+        );
+
+        let mut s = NvGpuThermalSensorsV2::with_mask(0x1ff);
+        s.temperatures[1] = (57.28_f32 * 256.0) as i32;
+        let hs = decode_nvapi_hotspot_c(&s, "NVIDIA GeForce RTX 3060 Laptop GPU")
+            .expect("hotspot decoded");
+        assert!((hs - 57.28).abs() < 0.05);
+        assert_eq!(
+            decode_nvapi_hotspot_c(&s, "NVIDIA GeForce RTX 5090"),
+            None
+        );
+    }
+
+    #[test]
+    fn tray_idle_gpu_still_samples_at_5s() {
+        let sleeping = GpuCollector::new(GameDetectionConfig::default(), true);
+        assert_eq!(
+            sleeping.min_interval(PowerMode::TrayIdle),
+            Some(Duration::from_secs(5))
+        );
+        let active = GpuCollector::new(GameDetectionConfig::default(), false);
+        assert_eq!(
+            active.min_interval(PowerMode::TrayIdle),
+            Some(Duration::from_secs(5))
+        );
     }
 }

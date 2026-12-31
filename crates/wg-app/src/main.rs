@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod cache_cleanup;
 mod daemon;
 mod ipc_server;
 mod selftest;
 mod tray;
 mod ui;
+mod weather;
 mod window_layout;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,9 @@ use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
 
 const SINGLE_INSTANCE_MUTEX: &str = r"Local\WatchGame_SingleInstance_v1";
@@ -82,10 +87,50 @@ fn ensure_selftest_console() {
 }
 
 fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == flag {
             return iter.next().cloned();
+        }
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn parse_startup_delay_secs(args: &[String]) -> u32 {
+    parse_flag_value(args, "--startup-delay")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+        .min(300)
+}
+
+fn sleep_startup_delay(secs: u32) {
+    let total = secs.min(300);
+    if total == 0 {
+        return;
+    }
+    for _ in 0..(total * 4) {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn parse_selftest_out_dir(args: &[String]) -> Option<String> {
+    if let Some(dir) = parse_flag_value(args, "--out-dir") {
+        return Some(dir);
+    }
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--selftest" {
+            let _mode = iter.next()?;
+            if let Some(next) = iter.next() {
+                if !next.starts_with("--") {
+                    return Some(next.clone());
+                }
+            }
+            return None;
         }
     }
     None
@@ -103,7 +148,7 @@ fn wait_for_pid_exit(pid: u32, max_wait: Duration) {
     }
 }
 
-fn run_ui_process(daemon_pid: Option<u32>, init_log: bool) {
+fn run_ui_process(daemon_pid: Option<u32>, init_log: bool, initial_tab: Option<ui::Tab>) {
     let _log_guard = if init_log {
         Some(wg_core::init_logging("ui"))
     } else {
@@ -134,7 +179,7 @@ fn run_ui_process(daemon_pid: Option<u32>, init_log: bool) {
     if let Err(err) = eframe::run_native(
         ui::WINDOW_TITLE,
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::WatchGameApp::new(cc, daemon_pid)))),
+        Box::new(move |cc| Ok(Box::new(ui::WatchGameApp::new(cc, daemon_pid, initial_tab)))),
     ) {
         tracing::error!(error = %err, "eframe UI exited with error");
         show_error_dialog(ERROR_DIALOG_TITLE, &format!("主界面启动或运行失败:\n{err}"));
@@ -142,6 +187,11 @@ fn run_ui_process(daemon_pid: Option<u32>, init_log: bool) {
 }
 
 fn main() {
+    // Declare Per-Monitor DPI Awareness v2 before creating any window or calling eframe.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if let Some(mode) = parse_flag_value(&args, "--selftest") {
@@ -150,7 +200,8 @@ fn main() {
         let iterations = parse_flag_value(&args, "--iterations")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(50);
-        let code = selftest::run_selftest(&mode, iterations);
+        let out_dir = parse_selftest_out_dir(&args);
+        let code = selftest::run_selftest(&mode, iterations, out_dir.as_deref());
         std::process::exit(code);
     }
 
@@ -158,8 +209,22 @@ fn main() {
 
     if args.iter().any(|a| a == "--ui") {
         let daemon_pid = parse_flag_value(&args, "--daemon-pid").and_then(|v| v.parse::<u32>().ok());
-        run_ui_process(daemon_pid, true);
+        let initial_tab = parse_flag_value(&args, "--tab").and_then(|t| {
+            if t.eq_ignore_ascii_case("overlay") {
+                Some(ui::Tab::HudStudio)
+            } else if t.eq_ignore_ascii_case("history") {
+                Some(ui::Tab::History)
+            } else {
+                None
+            }
+        });
+        run_ui_process(daemon_pid, true, initial_tab);
         return;
+    }
+
+    let startup_delay = parse_startup_delay_secs(&args);
+    if startup_delay > 0 {
+        sleep_startup_delay(startup_delay);
     }
 
     let _log_guard = wg_core::init_logging("daemon");
@@ -206,7 +271,7 @@ fn main() {
                 std::process::exit(code);
             }
         };
-        run_ui_process(None, false);
+        run_ui_process(None, false, None);
         embedded.shutdown();
         return;
     }

@@ -95,12 +95,68 @@ impl GpuVendor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PresentMode {
+    #[default]
+    Unknown,
+    HardwareLegacyFlip,
+    HardwareLegacyCopyToFrontBuffer,
+    HardwareIndependentFlip,
+    HardwareComposedIndependentFlip,
+    ComposedFlip,
+    ComposedCopyGpuGdi,
+    ComposedCopyCpuGdi,
+}
+
+impl PresentMode {
+    pub fn is_hardware(self) -> bool {
+        matches!(
+            self,
+            Self::HardwareLegacyFlip
+                | Self::HardwareLegacyCopyToFrontBuffer
+                | Self::HardwareIndependentFlip
+                | Self::HardwareComposedIndependentFlip
+        )
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::HardwareLegacyFlip => "Flip",
+            Self::HardwareLegacyCopyToFrontBuffer => "Copy",
+            Self::HardwareIndependentFlip => "Indep",
+            Self::HardwareComposedIndependentFlip => "MPO",
+            Self::ComposedFlip => "C-Flip",
+            Self::ComposedCopyGpuGdi | Self::ComposedCopyCpuGdi => "GDI",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PawnIoStatus {
+    #[default]
+    Unknown,
+    Installed {
+        version: String,
+    },
+    TooOld {
+        version: Option<String>,
+    },
+    NotInstalled,
+    NeedsAdmin,
+    ModuleMissing {
+        file: String,
+    },
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SessionEndReason {
     ProcessExited,
     #[default]
     UserStopped,
     AppShutdown,
     RecoveredAfterCrash,
+    IdleTimeout,
 }
 
 impl SessionEndReason {
@@ -110,6 +166,7 @@ impl SessionEndReason {
             Self::UserStopped => "user_stopped",
             Self::AppShutdown => "app_shutdown",
             Self::RecoveredAfterCrash => "recovered_after_crash",
+            Self::IdleTimeout => "idle_timeout",
         }
     }
 }
@@ -129,6 +186,7 @@ impl FromStr for SessionEndReason {
             "user_stopped" | "userstopped" => Ok(Self::UserStopped),
             "app_shutdown" | "appshutdown" => Ok(Self::AppShutdown),
             "recovered_after_crash" | "recoveredaftercrash" => Ok(Self::RecoveredAfterCrash),
+            "idle_timeout" | "idletimeout" => Ok(Self::IdleTimeout),
             other => Err(format!("unknown session end reason: {other}")),
         }
     }
@@ -151,6 +209,20 @@ pub struct CpuMetrics {
     pub temp_c: Option<f32>,
     pub power_w: Option<f32>,
     pub temp_source: String,
+    #[serde(default)]
+    pub p_core_temp_c: Option<f32>,
+    #[serde(default)]
+    pub e_core_temp_c: Option<f32>,
+    #[serde(default)]
+    pub power_pp0_w: Option<f32>,
+    #[serde(default)]
+    pub time_usage_pct: Option<f32>,
+    #[serde(default)]
+    pub usage_source: String,
+    #[serde(default)]
+    pub power_source: String,
+    #[serde(default)]
+    pub pawnio_status: PawnIoStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -165,6 +237,12 @@ pub struct GpuMetrics {
     pub clock_mhz: Option<u32>,
     pub mem_clock_mhz: Option<u32>,
     pub power_w: Option<f32>,
+    #[serde(default)]
+    pub power_instant_w: Option<f32>,
+    #[serde(default)]
+    pub power_avg_w: Option<f32>,
+    #[serde(default)]
+    pub power_limit_w: Option<f32>,
     pub fan_pct: Option<f32>,
     pub fan_rpm: Option<u32>,
     pub vram_used_mb: f32,
@@ -215,6 +293,10 @@ pub struct FpsMetrics {
     pub is_degraded: bool,
     pub render_api: RenderApi,
     pub mouse_polling_hz: Option<u32>,
+    #[serde(default)]
+    pub present_mode: PresentMode,
+    #[serde(default)]
+    pub primary_swapchain: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -259,6 +341,20 @@ pub struct SelfDiagnostics {
     pub uptime_secs: u64,
     pub is_elevated: bool,
     pub history: Vec<DiagPoint>,
+    #[serde(default)]
+    pub etw_events_lost: u32,
+    #[serde(default)]
+    pub etw_buffers_lost: u32,
+    #[serde(default)]
+    pub etw_decode_fallback_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct WeatherInfo {
+    pub city: String,
+    pub temp_c: f32,
+    pub condition: String,
+    pub updated_unix_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -274,6 +370,8 @@ pub struct MetricsSnapshot {
     pub fps: FpsMetrics,
     pub active_session: Option<ActiveSessionInfo>,
     pub diagnostics: SelfDiagnostics,
+    #[serde(default)]
+    pub weather: Option<WeatherInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -367,6 +465,22 @@ pub struct StorageStats {
     pub session_count: u64,
     pub sample_count: u64,
     pub oldest_session_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CacheSummary {
+    pub log_bytes: u64,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub temp_bytes: u64,
+    pub session_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CacheCleanupResult {
+    pub freed_bytes: u64,
+    pub deleted_files: u32,
+    pub deleted_sessions: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -386,6 +386,32 @@ pub fn miuix_badge(
     resp
 }
 
+/// 统一传感器来源徽章（无 Emoji，18px 紧凑胶囊，自动按源语义着色）。
+pub fn miuix_source_badge(ui: &mut egui::Ui, p: &MiuixPalette, source: &str) -> egui::Response {
+    let label = if source.trim().is_empty() {
+        "未知"
+    } else {
+        source.trim()
+    };
+    let (fg, bg) = super::theme::source_badge_colors(p, label);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), bold_font(10.0), fg);
+    let total_w = galley.size().x + 11.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 18.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(9), bg);
+    painter.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+    resp
+}
+
 fn button_colors(p: &MiuixPalette, tone: ButtonTone, enabled: bool) -> (Color32, Color32, Color32) {
     if !enabled {
         return (p.bg_elevated, Color32::TRANSPARENT, p.text_tertiary);

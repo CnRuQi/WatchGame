@@ -640,6 +640,36 @@ pub fn miuix_readout_pill(ui: &mut egui::Ui, p: &MiuixPalette, text: &str, width
     );
 }
 
+fn normalize_slider_range(min: f32, max: f32) -> (f32, f32) {
+    match (min.is_finite(), max.is_finite()) {
+        (true, true) => {
+            if min <= max {
+                (min, max)
+            } else {
+                (max, min)
+            }
+        }
+        (true, false) => (min, min),
+        (false, true) => (max, max),
+        (false, false) => (0.0, 1.0),
+    }
+}
+
+fn compute_slider_fill_width(w: f32, h: f32, frac: f32) -> f32 {
+    let safe_w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    let safe_h = if h.is_finite() { h.max(0.0) } else { 0.0 };
+    let safe_frac = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if safe_frac > 0.001 {
+        (safe_h.min(safe_w) + (safe_w - safe_h).max(0.0) * safe_frac).clamp(0.0, safe_w)
+    } else {
+        0.0
+    }
+}
+
 /// HyperOS 标志性厚胶囊滑块（24px 全圆角槽 + 饱满圆润填充条 + 端头竖白条 + 固定宽读数）
 #[allow(clippy::too_many_arguments)]
 pub fn miuix_slider(
@@ -669,24 +699,38 @@ pub fn miuix_slider(
         let r = 11_u8;
         let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
 
-        let min = *range.start();
-        let max = *range.end();
+        let (min, max) = normalize_slider_range(*range.start(), *range.end());
         let span = (max - min).max(f32::EPSILON);
         let pad_x = 12.0_f32;
         let usable_w = (rect.width() - pad_x).max(1.0);
 
         if resp.dragged() || resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let t = ((pos.x - (rect.left() + pad_x * 0.5)) / usable_w).clamp(0.0, 1.0);
-                let next = (min + t * span).clamp(min, max);
-                if (next - *value).abs() > 0.0005 {
+                let raw_t = (pos.x - (rect.left() + pad_x * 0.5)) / usable_w;
+                let t = if raw_t.is_finite() {
+                    raw_t.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let raw_next = min + t * span;
+                let next = if raw_next.is_finite() {
+                    raw_next.clamp(min, max)
+                } else {
+                    min
+                };
+                if !value.is_finite() || (next - *value).abs() > 0.0005 {
                     *value = next;
                     resp.mark_changed();
                 }
             }
         }
 
-        let frac = ((*value - min) / span).clamp(0.0, 1.0);
+        let raw_frac = (*value - min) / span;
+        let frac = if raw_frac.is_finite() {
+            raw_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(r), p.bg_inset);
         if resp.hovered() || resp.dragged() {
@@ -698,11 +742,7 @@ pub fn miuix_slider(
             );
         }
 
-        let fill_w = if frac > 0.001 {
-            (h + (w - h) * frac).clamp(h, w)
-        } else {
-            0.0
-        };
+        let fill_w = compute_slider_fill_width(w, h, frac);
         if fill_w > 0.0 {
             let active_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, h));
             painter.rect_filled(active_rect, CornerRadius::same(r), accent);
@@ -805,4 +845,52 @@ pub fn miuix_text_edit(
         );
     }
     resp.inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_helpers_handle_inverted_range_narrow_width_and_nan() {
+        assert_eq!(normalize_slider_range(0.0, 100.0), (0.0, 100.0));
+        assert_eq!(normalize_slider_range(100.0, 0.0), (0.0, 100.0));
+        assert_eq!(normalize_slider_range(f32::NAN, 10.0), (10.0, 10.0));
+        assert_eq!(normalize_slider_range(5.0, f32::INFINITY), (5.0, 5.0));
+        assert_eq!(normalize_slider_range(f32::NAN, f32::NEG_INFINITY), (0.0, 1.0));
+
+        // Narrow track w < h must never panic.
+        assert!((compute_slider_fill_width(10.0, 22.0, 0.5) - 10.0).abs() < 0.01);
+        assert!((compute_slider_fill_width(0.0, 22.0, 1.0) - 0.0).abs() < 0.01);
+        assert!((compute_slider_fill_width(-5.0, 22.0, 0.5) - 0.0).abs() < 0.01);
+        assert!((compute_slider_fill_width(100.0, 22.0, f32::NAN) - 0.0).abs() < 0.01);
+        assert!((compute_slider_fill_width(100.0, 22.0, 0.0) - 0.0).abs() < 0.01);
+        assert!((compute_slider_fill_width(100.0, 22.0, 1.0) - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn miuix_slider_handles_inverted_range_without_panic() {
+        let ctx = egui::Context::default();
+        let p = MiuixPalette::dark();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 120.0));
+        let mut value = f32::NAN;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(Pos2::new(220.0, 20.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(220.0, 20.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = miuix_slider(ui, &p, "测试", &mut value, 100.0..=0.0, p.primary_accent, "50");
+            });
+        });
+    }
 }

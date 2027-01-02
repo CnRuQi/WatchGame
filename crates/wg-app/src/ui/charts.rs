@@ -41,6 +41,67 @@ fn draw_chart_backdrop(painter: &egui::Painter, rect: Rect, p: &MiuixPalette) {
     );
 }
 
+fn compute_tooltip_rect(
+    anchor_x: f32,
+    anchor_y: f32,
+    chart_rect: Rect,
+    screen: Rect,
+    box_w: f32,
+    box_h: f32,
+) -> Rect {
+    let screen_left = if screen.left().is_finite() { screen.left() } else { 0.0 };
+    let screen_top = if screen.top().is_finite() { screen.top() } else { 0.0 };
+    let screen_right = if screen.right().is_finite() && screen.right() >= screen_left {
+        screen.right()
+    } else {
+        screen_left + 1.0
+    };
+    let screen_bottom = if screen.bottom().is_finite() && screen.bottom() >= screen_top {
+        screen.bottom()
+    } else {
+        screen_top + 1.0
+    };
+
+    let safe_w = if box_w.is_finite() { box_w.max(0.0) } else { 124.0 };
+    let safe_h = if box_h.is_finite() { box_h.max(0.0) } else { 24.0 };
+    let safe_x = if anchor_x.is_finite() { anchor_x } else { screen_left + 8.0 };
+    let safe_y = if anchor_y.is_finite() { anchor_y } else { screen_top + 8.0 };
+
+    let pad = 8.0_f32;
+    let max_bx = (screen_right - safe_w - pad).max(screen_left + pad);
+    let raw_bx = if safe_x + 12.0 + safe_w > screen_right - pad {
+        (safe_x - 12.0 - safe_w).max(screen_left + pad)
+    } else {
+        safe_x + 12.0
+    };
+    let bx = raw_bx.clamp(screen_left + pad, max_bx);
+
+    let chart_top = if chart_rect.top().is_finite() { chart_rect.top() } else { safe_y };
+    let chart_bottom = if chart_rect.bottom().is_finite() && chart_rect.bottom() >= chart_top {
+        chart_rect.bottom()
+    } else {
+        chart_top
+    };
+
+    let min_y = chart_top - 4.0;
+    let max_y = chart_bottom - safe_h;
+    let preferred_y = if min_y.is_finite() && max_y.is_finite() && max_y >= min_y {
+        safe_y.clamp(min_y, max_y)
+    } else {
+        let above_y = chart_top - safe_h - 6.0;
+        if above_y >= screen_top + pad {
+            above_y
+        } else {
+            chart_bottom + 6.0
+        }
+    };
+
+    let max_by = (screen_bottom - safe_h - pad).max(screen_top + pad);
+    let by = preferred_y.clamp(screen_top + pad, max_by);
+
+    Rect::from_min_size(Pos2::new(bx, by), Vec2::new(safe_w, safe_h))
+}
+
 /// Shared unclipped floating tooltip rendered onto `Order::Tooltip` with auto left/right flip.
 pub fn paint_chart_tooltip(
     ui: &Ui,
@@ -66,19 +127,16 @@ pub fn paint_chart_tooltip(
         }
         row_galleys.push((*col, lg, vg));
     }
-    let box_w = content_w.clamp(124.0, 290.0);
+    let box_w = if content_w.is_finite() {
+        content_w.clamp(124.0, 290.0)
+    } else {
+        124.0
+    };
     let line_h = 17.0_f32;
     let box_h = 24.0 + line_h * rows.len() as f32 + 6.0;
 
     let screen = ui.ctx().screen_rect();
-    let bx = if anchor_x + 12.0 + box_w > screen.right() - 8.0 {
-        (anchor_x - 12.0 - box_w).max(screen.left() + 8.0)
-    } else {
-        anchor_x + 12.0
-    };
-    let preferred_y = anchor_y.clamp(chart_rect.top() - 4.0, chart_rect.bottom() - box_h);
-    let by = preferred_y.clamp(screen.top() + 8.0, (screen.bottom() - box_h - 8.0).max(screen.top() + 8.0));
-    let tip = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(box_w, box_h));
+    let tip = compute_tooltip_rect(anchor_x, anchor_y, chart_rect, screen, box_w, box_h);
 
     painter.add(p.popup_shadow.as_shape(tip, CornerRadius::same(RADIUS_SMALL)));
     painter.rect_filled(tip, CornerRadius::same(RADIUS_SMALL), p.bg_surface);
@@ -748,4 +806,117 @@ pub fn draw_frametime_histogram(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_inside_screen(tip: Rect, screen: Rect, box_w: f32, box_h: f32) {
+        assert!(tip.min.x.is_finite() && tip.min.y.is_finite());
+        assert!(tip.max.x.is_finite() && tip.max.y.is_finite());
+        assert!((tip.width() - box_w).abs() < 0.01);
+        assert!((tip.height() - box_h).abs() < 0.01);
+        assert!(tip.left() >= screen.left() + 8.0 - 0.01);
+        assert!(tip.top() >= screen.top() + 8.0 - 0.01);
+        if box_w <= screen.width() - 16.0 {
+            assert!(tip.right() <= screen.right() - 8.0 + 0.01);
+        }
+        if box_h <= screen.height() - 16.0 {
+            assert!(tip.bottom() <= screen.bottom() - 8.0 + 0.01);
+        }
+    }
+
+    #[test]
+    fn tooltip_placement_never_panics_on_short_sparkline_or_nan() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Exact user log repro: chart_rect.top() = 514.875, height = 30.0, box_h = 65.0
+        // Previously panicked with min = 510.875 > max = 479.875.
+        let repro = Rect::from_min_size(Pos2::new(120.0, 514.875), Vec2::new(260.0, 30.0));
+        let tip = compute_tooltip_rect(220.0, 514.875, repro, screen, 160.0, 65.0);
+        assert_inside_screen(tip, screen, 160.0, 65.0);
+        assert!((tip.bottom() - (repro.top() - 6.0)).abs() < 0.01);
+
+        // Zero-height chart.
+        let zero_h = Rect::from_min_size(Pos2::new(100.0, 300.0), Vec2::new(200.0, 0.0));
+        let tip_zero = compute_tooltip_rect(150.0, 300.0, zero_h, screen, 140.0, 65.0);
+        assert_inside_screen(tip_zero, screen, 140.0, 65.0);
+
+        // Near top edge: flips below chart instead of clipping off the top.
+        let near_top = Rect::from_min_size(Pos2::new(100.0, 18.0), Vec2::new(200.0, 30.0));
+        let tip_top = compute_tooltip_rect(150.0, 18.0, near_top, screen, 140.0, 65.0);
+        assert_inside_screen(tip_top, screen, 140.0, 65.0);
+        assert!((tip_top.top() - (near_top.bottom() + 6.0)).abs() < 0.01);
+
+        // Near bottom edge: stays above chart and inside screen bottom.
+        let near_bottom = Rect::from_min_size(Pos2::new(100.0, 686.0), Vec2::new(200.0, 30.0));
+        let tip_bot = compute_tooltip_rect(150.0, 686.0, near_bottom, screen, 140.0, 65.0);
+        assert_inside_screen(tip_bot, screen, 140.0, 65.0);
+        assert!(tip_bot.bottom() <= near_bottom.top() - 5.9);
+
+        // Near right edge: flips to the left side of the anchor.
+        let near_right = Rect::from_min_size(Pos2::new(1000.0, 400.0), Vec2::new(260.0, 30.0));
+        let tip_right = compute_tooltip_rect(1240.0, 400.0, near_right, screen, 180.0, 65.0);
+        assert_inside_screen(tip_right, screen, 180.0, 65.0);
+        assert!(tip_right.right() <= 1240.0);
+
+        // NaN / infinite inputs never panic and remain finite inside screen bounds.
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, f32::NAN), Pos2::new(f32::NAN, f32::NAN));
+        let tip_nan = compute_tooltip_rect(f32::NAN, f32::INFINITY, nan_rect, screen, f32::NAN, f32::NEG_INFINITY);
+        assert!(tip_nan.min.x.is_finite() && tip_nan.min.y.is_finite());
+        assert!(tip_nan.max.x.is_finite() && tip_nan.max.y.is_finite());
+        assert!(tip_nan.left() >= screen.left() + 8.0 - 0.01);
+        assert!(tip_nan.top() >= screen.top() + 8.0 - 0.01);
+
+        // Tall chart preserves in-chart vertical clamping.
+        let tall = Rect::from_min_size(Pos2::new(100.0, 120.0), Vec2::new(400.0, 220.0));
+        let tip_tall = compute_tooltip_rect(250.0, 120.0, tall, screen, 150.0, 65.0);
+        assert_inside_screen(tip_tall, screen, 150.0, 65.0);
+        assert!((tip_tall.top() - 120.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn hovering_compact_30px_sparkline_does_not_panic() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let p = MiuixPalette::dark();
+        let samples = [12.0_f32, 24.5, 31.0, 28.0, 42.0, 39.5];
+        let meta = SparklineMeta {
+            label: "CPU 占用",
+            unit: "%",
+            decimals: 1,
+            sample_interval_ms: 1000,
+        };
+        let mut spark_rect = Rect::NOTHING;
+
+        // First frame allocates sparkline rect at a realistic lower-page y position (~514.875).
+        let raw1 = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw1, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add_space(506.0);
+                let before = ui.cursor().min;
+                draw_sparkline(ui, &p, &samples, p.primary_accent, 100.0, 30.0, Some(meta));
+                spark_rect = Rect::from_min_size(before, Vec2::new(260.0, 30.0));
+            });
+        });
+
+        // Second frame hovers directly over the 30px sparkline to trigger paint_chart_tooltip.
+        let hover_pos = spark_rect.center();
+        let raw2 = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(hover_pos)],
+            ..Default::default()
+        };
+        let out = ctx.run(raw2, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add_space(506.0);
+                draw_sparkline(ui, &p, &samples, p.primary_accent, 100.0, 30.0, Some(meta));
+            });
+        });
+        assert!(!out.shapes.is_empty());
+    }
 }

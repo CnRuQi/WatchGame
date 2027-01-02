@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     low1_fps REAL,
     low01_fps REAL,
     is_mock INTEGER NOT NULL DEFAULT 0,
-    end_reason TEXT
+    end_reason TEXT,
+    is_benchmark INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS samples (
@@ -78,9 +79,35 @@ pub fn configure_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Initialize the fixed 4-table schema and ensure `schema_version = "1"` is recorded.
+/// Idempotently add `sessions.is_benchmark` for databases created before benchmark tagging existed.
+fn ensure_column_sessions_is_benchmark(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+    let mut has_column = false;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row?.eq_ignore_ascii_case("is_benchmark") {
+            has_column = true;
+            break;
+        }
+    }
+    drop(stmt);
+    if !has_column {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN is_benchmark INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        info!("migrated sessions table: added is_benchmark column");
+    }
+    Ok(())
+}
+
+/// Initialize the fixed 4-table schema, run idempotent column migrations, and ensure `schema_version = "1"` is recorded.
 pub fn init_schema(conn: &Connection) -> Result<String> {
     conn.execute_batch(SCHEMA_SQL)?;
+    ensure_column_sessions_is_benchmark(conn)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_benchmark ON sessions(is_benchmark, start_time DESC);",
+    )?;
     conn.execute(
         "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
         params![SCHEMA_VERSION],

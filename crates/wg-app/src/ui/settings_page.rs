@@ -14,9 +14,11 @@ use super::widgets::{
     miuix_badge, miuix_brand_logo, miuix_button, miuix_card, miuix_card_min_height, miuix_divider,
     miuix_inset_box, miuix_kpi_tile, miuix_progress_bar, miuix_section_header, miuix_segmented,
     miuix_setting_row, miuix_slider, miuix_source_badge, miuix_status_chip, miuix_switch,
-    miuix_warning_icon, ButtonShape, ButtonTone,
+    miuix_text_edit, miuix_warning_icon, ButtonShape, ButtonTone,
 };
-use super::settings_extra::{render_cache_cleanup_card, render_driver_optimization_card};
+use super::settings_extra::{
+    render_alerts_and_benchmark_card, render_cache_cleanup_card, render_driver_optimization_card,
+};
 use super::UiViewCtx;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,7 @@ pub struct SettingsPage {
     mock_exe_name: String,
     is_portable: bool,
     confirm_clear_all_cache: bool,
+    capturing_bench_hotkey: bool,
 }
 
 impl SettingsPage {
@@ -41,6 +44,7 @@ impl SettingsPage {
             mock_exe_name: "StarRail.exe".to_string(),
             is_portable,
             confirm_clear_all_cache: false,
+            capturing_bench_hotkey: false,
         }
     }
 
@@ -73,14 +77,38 @@ impl SettingsPage {
         let p = ctx.palette;
         let prev_sub = self.subtab;
 
-        miuix_card(ui, p, Margin::symmetric(14, 10), |ui| {
-            let opts = [
-                ("常规与外观", SettingsSubTab::General),
-                ("软件更新与关于", SettingsSubTab::Updates),
-                ("系统自检", SettingsSubTab::SelfCheck),
-            ];
-            miuix_segmented(ui, p, "settings_subtab_seg", &opts, &mut self.subtab);
+        let mut save_top_requested = false;
+        miuix_card(ui, p, Margin::symmetric(14, 8), |ui| {
+            ui.horizontal(|ui| {
+                let opts = [
+                    ("常规与外观", SettingsSubTab::General),
+                    ("软件更新与关于", SettingsSubTab::Updates),
+                    ("系统自检", SettingsSubTab::SelfCheck),
+                ];
+                miuix_segmented(ui, p, "settings_subtab_seg", &opts, &mut self.subtab);
+                if self.subtab == SettingsSubTab::General {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if miuix_button(
+                            ui,
+                            p,
+                            "保存设置",
+                            Vec2::new(88.0, 28.0),
+                            ButtonTone::Primary,
+                            ButtonShape::Pill,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            save_top_requested = true;
+                        }
+                    });
+                }
+            });
         });
+        if save_top_requested {
+            ctx.client
+                .send(UiCmd::SaveConfig(Box::new(ctx.draft_config.clone())));
+        }
 
         let changed = self.subtab != prev_sub;
         if changed {
@@ -128,6 +156,8 @@ impl SettingsPage {
             ctx.client
                 .send(UiCmd::SaveConfig(Box::new(ctx.draft_config.clone())));
         }
+        ui.add_space(10.0);
+        render_alerts_and_benchmark_card(ui, ctx, &mut self.capturing_bench_hotkey);
         ui.add_space(10.0);
         render_driver_optimization_card(ui, ctx);
     }
@@ -183,39 +213,31 @@ impl SettingsPage {
             }
 
             ui.add_space(4.0);
-            miuix_switch(ui, p, "gen_sleep", &mut g.idle_sleep_enabled, "托盘空闲自动降频（GPU 仍 5s 保活）");
+            miuix_switch(ui, p, "gen_sleep", &mut g.idle_sleep_enabled, "托盘空闲自动降频（深度休眠并修剪内存）");
             miuix_switch(ui, p, "gen_procsnap", &mut g.record_process_snapshots, "游戏中每 60s 记录 Top 进程快照");
             miuix_switch(ui, p, "gen_autostart", &mut g.autostart, "开机自启动（最小化到托盘）");
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                ui.label(RichText::new("开机延迟").font(regular_font(11.5)).color(p.text_secondary));
-                for d in [0u32, 10, 30, 60] {
-                    let lbl = if d == 0 { "无".to_string() } else { format!("{d}s") };
-                    if miuix_button(ui, p, &lbl, Vec2::new(42.0, 22.0), if g.autostart_delay_secs == d { ButtonTone::Primary } else { ButtonTone::Secondary }, ButtonShape::Pill, true).clicked() {
-                        g.autostart_delay_secs = d;
+            ui.add_enabled_ui(g.autostart, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.label(RichText::new("开机延迟").font(regular_font(11.5)).color(p.text_secondary));
+                    for d in [0u32, 10, 30, 60] {
+                        let lbl = if d == 0 { "无".to_string() } else { format!("{d}s") };
+                        if miuix_button(ui, p, &lbl, Vec2::new(42.0, 22.0), if g.autostart_delay_secs == d { ButtonTone::Primary } else { ButtonTone::Secondary }, ButtonShape::Pill, g.autostart).clicked() {
+                            g.autostart_delay_secs = d;
+                        }
                     }
+                    if !g.autostart {
+                        ui.label(RichText::new("开启自启后可调").font(regular_font(10.5)).color(p.text_tertiary));
+                    }
+                });
+                let mut delay_f = g.autostart_delay_secs as f32;
+                let delay_str = format!("{} s", g.autostart_delay_secs);
+                if miuix_slider(ui, p, "开机延迟启动", &mut delay_f, 0.0..=300.0, p.primary_accent, &delay_str).changed() {
+                    g.autostart_delay_secs = delay_f.round().clamp(0.0, 300.0) as u32;
                 }
             });
-            let mut delay_f = g.autostart_delay_secs as f32;
-            let delay_str = format!("{} s", g.autostart_delay_secs);
-            if miuix_slider(ui, p, "开机延迟启动", &mut delay_f, 0.0..=300.0, p.primary_accent, &delay_str).changed() {
-                g.autostart_delay_secs = delay_f.round().clamp(0.0, 300.0) as u32;
-            }
 
-            ui.add_space(10.0);
-            if miuix_button(
-                ui,
-                p,
-                "保存常规与报告设置",
-                Vec2::new(132.0, 30.0),
-                ButtonTone::Primary,
-                ButtonShape::Pill,
-                true,
-            )
-            .clicked()
-            {
-                *save_settings = true;
-            }
+            let _ = save_settings;
         });
     }
 
@@ -241,7 +263,7 @@ impl SettingsPage {
             if r.show_weather_location {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("城市").font(regular_font(11.5)).color(p.text_secondary));
-                    ui.add(egui::TextEdit::singleline(&mut r.weather_city).hint_text("留空按 IP 定位，如 Beijing/北京").desired_width(170.0).font(mono_font(11.5)));
+                    miuix_text_edit(ui, p, &mut r.weather_city, "留空按 IP 定位，如北京", 180.0);
                     ui.label(RichText::new("刷新(分)").font(regular_font(11.5)).color(p.text_secondary));
                     ui.add(egui::DragValue::new(&mut r.weather_refresh_mins).range(10..=180));
                 });
@@ -259,47 +281,46 @@ impl SettingsPage {
                             .color(p.text_secondary),
                     );
                     let w = (ui.available_width() - 8.0).max(120.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.mock_exe_name)
-                            .desired_width(w)
-                            .font(mono_font(12.0)),
-                    );
+                    miuix_text_edit(ui, p, &mut self.mock_exe_name, "StarRail.exe", w);
                 });
                 ui.add_space(10.0);
-                let is_mock_running = ctx
-                    .state
-                    .snapshot
-                    .active_session
-                    .as_ref()
-                    .is_some_and(|s| s.is_mock);
-                if !is_mock_running {
-                    if miuix_button(
+                // Wrap button in `ui.horizontal` so `ui.columns(2)` never stretches it full width (V-03).
+                ui.horizontal(|ui| {
+                    let is_mock_running = ctx
+                        .state
+                        .snapshot
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|s| s.is_mock);
+                    if !is_mock_running {
+                        if miuix_button(
+                            ui,
+                            p,
+                            "启动模拟会话",
+                            Vec2::new(112.0, 30.0),
+                            ButtonTone::Tonal,
+                            ButtonShape::Pill,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            ctx.client
+                                .send(UiCmd::StartMockSession(self.mock_exe_name.clone()));
+                        }
+                    } else if miuix_button(
                         ui,
                         p,
-                        "启动模拟会话",
+                        "停止模拟会话",
                         Vec2::new(112.0, 30.0),
-                        ButtonTone::Tonal,
+                        ButtonTone::Secondary,
                         ButtonShape::Pill,
                         true,
                     )
                     .clicked()
                     {
-                        ctx.client
-                            .send(UiCmd::StartMockSession(self.mock_exe_name.clone()));
+                        ctx.client.send(UiCmd::StopMockSession);
                     }
-                } else if miuix_button(
-                    ui,
-                    p,
-                    "停止模拟会话",
-                    Vec2::new(112.0, 30.0),
-                    ButtonTone::Secondary,
-                    ButtonShape::Pill,
-                    true,
-                )
-                .clicked()
-                {
-                    ctx.client.send(UiCmd::StopMockSession);
-                }
+                });
             });
 
             ui.add_space(14.0);
@@ -413,11 +434,12 @@ impl SettingsPage {
                                 .color(p.text_secondary),
                         );
                         let w = (ui.available_width() - 8.0).max(180.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ucfg.custom_proxy_url)
-                                .hint_text("例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")
-                                .desired_width(w)
-                                .font(mono_font(11.5)),
+                        miuix_text_edit(
+                            ui,
+                            p,
+                            &mut ucfg.custom_proxy_url,
+                            "例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080",
+                            w,
                         );
                     });
                 }
@@ -689,7 +711,42 @@ impl SettingsPage {
 
         // Unified sensor sources, ETW packet loss health & PawnIO status guidance.
         miuix_card(ui, p, Margin::same(14), |ui| {
-            miuix_section_header(ui, p, "采集源与健康度", None);
+            ui.horizontal_wrapped(|ui| {
+                miuix_section_header(ui, p, "采集源与健康度", None);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if miuix_button(
+                        ui,
+                        p,
+                        "导出诊断报告 (.json)",
+                        Vec2::new(142.0, 26.0),
+                        ButtonTone::Tonal,
+                        ButtonShape::Pill,
+                        true,
+                    )
+                    .on_hover_text("导出脱敏配置、当前快照、ETW 健康度及最近 100 行当日日志（自动隐藏代理与城市等隐私）")
+                    .clicked()
+                    {
+                        let filename = format!(
+                            "diagnostics-{}.json",
+                            Local::now().format("%Y%m%d-%H%M%S")
+                        );
+                        let out_path = wg_core::config::AppConfig::default_data_dir()
+                            .join(filename)
+                            .to_string_lossy()
+                            .to_string();
+                        ctx.client.send(UiCmd::ExportDiagnostics(out_path));
+                    }
+                });
+            });
+            if let Some((ref msg, is_err)) = ctx.state.last_diag_export {
+                ui.add_space(4.0);
+                miuix_badge(
+                    ui,
+                    msg,
+                    if is_err { p.status_danger_text } else { p.status_ok_text },
+                    if is_err { p.status_danger_soft } else { p.status_ok_soft },
+                );
+            }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);

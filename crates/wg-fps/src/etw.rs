@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 use wg_core::model::{EtwStatus, PresentMode, RenderApi};
+use wg_core::handle::is_current_process_elevated;
+use wg_core::ipc::instance_suffix;
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOLEAN, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
@@ -19,7 +21,8 @@ use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
     EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0,
     EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_EVENT_ID, EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD,
-    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_CONTROL_UPDATE,
+    EVENT_TRACE_LOGFILEW,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, MAX_EVENT_FILTER_EVENT_ID_COUNT,
     PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
     WNODE_FLAG_TRACED_GUID,
@@ -48,6 +51,9 @@ pub const ETW_LOG_FILE_MODE: u32 = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_
 /// Flush interval in milliseconds (10ms eliminates 1-second burst arrival jitter).
 pub const ETW_FLUSH_TIMER_MS: u32 = 10;
 
+/// Flush interval in milliseconds when WatchGame is in idle mode (500ms cuts flush wakeups 50x).
+pub const ETW_IDLE_FLUSH_TIMER_MS: u32 = 500;
+
 /// ETW buffer size in kilobytes.
 pub const ETW_BUFFER_SIZE_KB: u32 = 64;
 
@@ -68,6 +74,18 @@ pub const MAX_EVENT_IDS: usize = MAX_EVENT_FILTER_EVENT_ID_COUNT as usize;
 
 /// Fixed ETW real-time trace session name used by WatchGame.
 pub const ETW_SESSION_NAME: &str = "WatchGame_ETW_Session";
+const ERROR_ALREADY_EXISTS_WIN32: u32 = 0xB7; // 183
+
+/// Effective ETW session name for this process namespace. Appending `instance_suffix()` keeps
+/// isolated development / test instances from stopping or colliding with a running daemon's trace.
+pub fn effective_etw_session_name() -> String {
+    let suffix = instance_suffix();
+    if suffix.is_empty() {
+        ETW_SESSION_NAME.to_string()
+    } else {
+        format!("{ETW_SESSION_NAME}{suffix}")
+    }
+}
 
 /// Sentinel invalid consumer handle (`(TRACEHANDLE)-1`).
 pub const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
@@ -1113,7 +1131,7 @@ impl TracePropertiesBuffer {
     pub fn new(session_name: &str) -> Self {
         let header_bytes = size_of::<EVENT_TRACE_PROPERTIES>();
         let name_bytes = (session_name.encode_utf16().count() + 1) * size_of::<u16>();
-        let total_bytes = header_bytes + name_bytes + 128;
+        let total_bytes = header_bytes + name_bytes + 1024;
         let word_len = total_bytes.div_ceil(size_of::<u64>());
         let mut buf = Self {
             words: vec![0u64; word_len],
@@ -1166,6 +1184,33 @@ impl TracePropertiesBuffer {
         }
     }
 
+    /// Configure an `EVENT_TRACE_PROPERTIES` buffer (typically returned by
+    /// `ControlTraceW(EVENT_TRACE_CONTROL_QUERY)`) for `EVENT_TRACE_CONTROL_UPDATE` to change only
+    /// `FlushTimer` while preserving real-time millisecond flush flags and buffer ceiling.
+    pub fn prepare_flush_timer_update(&mut self, idle: bool) {
+        let props = self.as_mut_ptr();
+        let target_ms = if idle {
+            ETW_IDLE_FLUSH_TIMER_MS
+        } else {
+            ETW_FLUSH_TIMER_MS
+        };
+        // SAFETY: `words` is zero-initialized, 8-byte aligned, and holds `EVENT_TRACE_PROPERTIES`.
+        unsafe {
+            (*props).Wnode.BufferSize = self.total_bytes as u32;
+            (*props).LogFileNameOffset = 0;
+            (*props).LogFileMode |= EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_USE_MS_FLUSH_TIMER;
+            (*props).MaximumBuffers = 0;
+            (*props).FlushTimer = target_ms;
+        }
+    }
+
+    /// Expose configured `LogFileNameOffset` for unit testing.
+    pub fn log_file_name_offset(&self) -> u32 {
+        let props = self.words.as_ptr() as *const EVENT_TRACE_PROPERTIES;
+        // SAFETY: `words` holds a valid `EVENT_TRACE_PROPERTIES` header.
+        unsafe { (*props).LogFileNameOffset }
+    }
+
     /// Expose configured `(log_file_mode, flush_timer_ms, min_buffers, max_buffers)` for testing.
     pub fn configured_params(&self) -> (u32, u32, u32, u32) {
         let props = self.words.as_ptr() as *const EVENT_TRACE_PROPERTIES;
@@ -1185,7 +1230,7 @@ impl TracePropertiesBuffer {
 ///
 /// Returns the Win32 status code (`0` or `ERROR_WMI_INSTANCE_NOT_FOUND` indicate no live session).
 pub fn stop_orphan_etw_session() -> u32 {
-    stop_etw_session_by_handle(0, ETW_SESSION_NAME)
+    stop_etw_session_by_handle(0, &effective_etw_session_name())
 }
 
 fn query_etw_session_losses(session_handle: u64, name: &str) -> Option<(u32, u32)> {
@@ -1211,6 +1256,68 @@ fn query_etw_session_losses(session_handle: u64, name: &str) -> Option<(u32, u32
     } else {
         None
     }
+}
+
+fn update_etw_flush_timer(session_handle: u64, name: &str, idle: bool) -> bool {
+    let mut props = TracePropertiesBuffer::new(name);
+    let wide = to_wide_null(name);
+    let instance_name = if session_handle != 0 {
+        PCWSTR::null()
+    } else {
+        PCWSTR(wide.as_ptr())
+    };
+    let query_rc = unsafe {
+        ControlTraceW(
+            CONTROLTRACE_HANDLE {
+                Value: session_handle,
+            },
+            instance_name,
+            props.as_mut_ptr(),
+            EVENT_TRACE_CONTROL_QUERY,
+        )
+    };
+    if query_rc != ERROR_SUCCESS {
+        debug!(
+            session = name,
+            code = query_rc.0,
+            idle,
+            "ControlTraceW QUERY before FlushTimer update failed"
+        );
+        return false;
+    }
+
+    props.prepare_flush_timer_update(idle);
+    let update_rc = unsafe {
+        ControlTraceW(
+            CONTROLTRACE_HANDLE {
+                Value: session_handle,
+            },
+            instance_name,
+            props.as_mut_ptr(),
+            EVENT_TRACE_CONTROL_UPDATE,
+        )
+    };
+    if update_rc != ERROR_SUCCESS {
+        debug!(
+            session = name,
+            code = update_rc.0,
+            idle,
+            "ControlTraceW UPDATE FlushTimer returned non-zero"
+        );
+        return false;
+    }
+
+    debug!(
+        session = name,
+        idle,
+        flush_ms = if idle {
+            ETW_IDLE_FLUSH_TIMER_MS
+        } else {
+            ETW_FLUSH_TIMER_MS
+        },
+        "updated ETW FlushTimer"
+    );
+    true
 }
 
 fn stop_etw_session_by_handle(session_handle: u64, name: &str) -> u32 {
@@ -1256,7 +1363,15 @@ impl EtwSessionGuard {
         let wide = to_wide_null(session_name);
         let mut handle = CONTROLTRACE_HANDLE::default();
 
-        let rc = unsafe { StartTraceW(&mut handle, PCWSTR(wide.as_ptr()), props.as_mut_ptr()) };
+        let mut rc = unsafe { StartTraceW(&mut handle, PCWSTR(wide.as_ptr()), props.as_mut_ptr()) };
+        if rc.0 == ERROR_ALREADY_EXISTS_WIN32 {
+            // A session with this name is still tearing down or held by another namespace; give
+            // teardown a brief window and retry once before reporting failure.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _ = stop_etw_session_by_handle(0, session_name);
+            props = TracePropertiesBuffer::new(session_name);
+            rc = unsafe { StartTraceW(&mut handle, PCWSTR(wide.as_ptr()), props.as_mut_ptr()) };
+        }
         if rc != ERROR_SUCCESS {
             return Err(rc.0);
         }
@@ -1576,6 +1691,7 @@ pub struct EtwFpsEngine {
     tracker: Arc<Mutex<FpsTracker>>,
     status: Arc<Mutex<EtwStatus>>,
     running: Arc<AtomicBool>,
+    idle_mode: AtomicBool,
     session_control: Arc<Mutex<EtwControlState>>,
     ctx: Arc<EtwCallbackContext>,
     worker: Option<JoinHandle<()>>,
@@ -1627,6 +1743,7 @@ impl EtwFpsEngine {
             tracker,
             status,
             running,
+            idle_mode: AtomicBool::new(false),
             session_control,
             ctx,
             worker,
@@ -1650,6 +1767,44 @@ impl EtwFpsEngine {
 
     pub fn health_stats(&self) -> EtwHealthStats {
         self.ctx.counters.snapshot()
+    }
+
+    /// Switch the live ETW session's `FlushTimer` between active (`10ms`) and idle (`500ms`)
+    /// modes via `ControlTraceW(EVENT_TRACE_CONTROL_QUERY -> EVENT_TRACE_CONTROL_UPDATE)`.
+    ///
+    /// Returns `false` safely (with no status change or error spam) when no live session exists
+    /// (e.g. non-admin degradation or stopped engine) or if Windows denies/rejects the update.
+    /// When the session is live and already in the requested mode, skips the syscall and returns
+    /// `true` idempotently.
+    pub fn set_idle_mode(&self, idle: bool) -> bool {
+        let target = {
+            let guard = self
+                .session_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .active
+                .as_ref()
+                .filter(|c| !c.stopped)
+                .map(|c| (c.session_handle, c.session_name.clone()))
+        };
+        let Some((handle, name)) = target else {
+            return false;
+        };
+        if self.idle_mode.load(Ordering::Acquire) == idle {
+            return true;
+        }
+        if update_etw_flush_timer(handle, &name, idle) {
+            self.idle_mode.store(idle, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return whether the engine is currently configured for idle ETW flush cadence (`500ms`).
+    pub fn is_idle_mode(&self) -> bool {
+        self.idle_mode.load(Ordering::Acquire)
     }
 
     /// Query `ControlTraceW(EVENT_TRACE_CONTROL_QUERY)` for `(events_lost, buffers_lost)` and
@@ -1824,19 +1979,24 @@ fn run_etw_thread(
         return;
     }
 
-    let mut session = match EtwSessionGuard::start(ETW_SESSION_NAME) {
+    let session_name = effective_etw_session_name();
+    let mut session = match EtwSessionGuard::start(&session_name) {
         Ok(guard) => guard,
-        Err(code) if code == ERROR_ACCESS_DENIED.0 => {
+        Err(code)
+            if code == ERROR_ACCESS_DENIED.0
+                || (code == ERROR_ALREADY_EXISTS_WIN32 && !is_current_process_elevated()) =>
+        {
             info!(
-                session = ETW_SESSION_NAME,
-                "ETW StartTraceW denied (non-admin); degrading to AccessDeniedNeedsAdmin"
+                session = %session_name,
+                code,
+                "ETW session unavailable without admin rights; degrading to AccessDeniedNeedsAdmin"
             );
             *status.lock().unwrap_or_else(|e| e.into_inner()) =
                 EtwStatus::AccessDeniedNeedsAdmin;
             return;
         }
         Err(code) => {
-            warn!(session = ETW_SESSION_NAME, code, "ETW StartTraceW failed");
+            warn!(session = %session_name, code, "ETW StartTraceW failed");
             *status.lock().unwrap_or_else(|e| e.into_inner()) =
                 EtwStatus::Failed(format!("StartTraceW failed with Win32 error {code}"));
             return;
@@ -1860,12 +2020,12 @@ fn run_etw_thread(
         }
         ctrl.active = Some(SharedSessionControl {
             session_handle: session.session_handle(),
-            session_name: ETW_SESSION_NAME.to_string(),
+            session_name: session_name.clone(),
             stopped: false,
         });
     }
 
-    let mut logger_name = to_wide_null(ETW_SESSION_NAME);
+    let mut logger_name = to_wide_null(&session_name);
     let raw_ctx = Arc::into_raw(Arc::clone(&ctx)) as *mut c_void;
 
     let mut logfile = EVENT_TRACE_LOGFILEW {
@@ -1902,7 +2062,7 @@ fn run_etw_thread(
 
     session.set_trace_handle(trace_handle.Value);
     *status.lock().unwrap_or_else(|e| e.into_inner()) = EtwStatus::Active;
-    info!(session = ETW_SESSION_NAME, "ETW real-time FPS trace active");
+    info!(session = %session_name, "ETW real-time FPS trace active");
 
     let handles = [trace_handle];
     let rc = unsafe { ProcessTrace(&handles, None, None) };

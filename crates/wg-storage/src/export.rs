@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use wg_core::model::{ExportFormat, SessionDetail};
 
-use crate::error::Result;
+use crate::error::{Result, StorageError};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -131,12 +131,80 @@ pub fn write_file_atomic(output_path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Export a `SessionDetail` to CSV or JSON atomically. Returns the number of exported sample rows.
+/// Validate an export or diagnostic output destination before creating or overwriting any file.
+///
+/// Export and diagnostic IPC handlers may run elevated; restrict output paths to absolute local
+/// drive paths with the expected extension, rejecting device/UNC prefixes, `..` traversal, and
+/// Windows system/program directories.
+pub fn validate_output_path_with_ext(expected_ext: &str, output_path: &Path) -> Result<()> {
+    let expected = expected_ext.trim_start_matches('.');
+    let raw = output_path.to_string_lossy();
+    if raw.starts_with(r"\\.\") || raw.starts_with(r"\\?\") || raw.starts_with(r"\\") {
+        return Err(StorageError::InvalidArgument(
+            "导出路径不能使用设备路径或远程 UNC 路径".to_string(),
+        ));
+    }
+    if !output_path.is_absolute() {
+        return Err(StorageError::InvalidArgument(
+            "导出路径必须是绝对路径".to_string(),
+        ));
+    }
+    if output_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(StorageError::InvalidArgument(
+            "导出路径不能包含上级目录跳转 (..)".to_string(),
+        ));
+    }
+    let ext = output_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !ext.eq_ignore_ascii_case(expected) {
+        return Err(StorageError::InvalidArgument(format!(
+            "导出文件扩展名必须为 .{expected}"
+        )));
+    }
+    let path_str = raw.replace('/', "\\").to_lowercase();
+    let mut forbidden: Vec<String> = Vec::new();
+    if let Some(root) = std::env::var_os("SystemDrive").or_else(|| std::env::var_os("SystemRoot").map(|w| {
+        let s = w.to_string_lossy().to_string();
+        s.chars().take(3).collect::<String>().into()
+    })) {
+        let drive = root.to_string_lossy().replace('/', "\\");
+        let drive = drive.trim_end_matches('\\').to_string();
+        for sub in ["\\windows", "\\program files", "\\program files (x86)", "\\programdata"] {
+            forbidden.push(format!("{drive}{sub}"));
+        }
+    }
+    forbidden.extend([
+        "c:\\windows".to_string(),
+        "c:\\program files".to_string(),
+        "c:\\program files (x86)".to_string(),
+        "c:\\programdata".to_string(),
+    ]);
+    for f in &forbidden {
+        if path_str == *f || path_str.starts_with(&format!("{f}\\")) {
+            return Err(StorageError::InvalidArgument(
+                "导出路径不能位于系统或程序安装目录内".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a session export destination before any file is created or overwritten.
+pub fn validate_export_output_path(format: ExportFormat, output_path: &Path) -> Result<()> {
+    validate_output_path_with_ext(format.extension(), output_path)
+}
+
 pub fn export_session_detail(
     detail: &SessionDetail,
     format: ExportFormat,
     output_path: &Path,
 ) -> Result<usize> {
+    validate_export_output_path(format, output_path)?;
     match format {
         ExportFormat::Csv => {
             let csv = render_csv(detail);
@@ -148,4 +216,29 @@ pub fn export_session_detail(
         }
     }
     Ok(detail.samples.len())
+}
+
+#[cfg(test)]
+mod export_path_tests {
+    use super::*;
+
+    #[test]
+    fn export_path_rejects_traversal_extensions_and_system_dirs() {
+        let base = std::env::temp_dir().join("wg_export_path_test");
+        assert!(validate_export_output_path(ExportFormat::Csv, &base.join("ok.csv")).is_ok());
+        assert!(validate_export_output_path(ExportFormat::Json, &base.join("ok.JSON")).is_ok());
+        assert!(validate_export_output_path(ExportFormat::Csv, &base.join("bad.json")).is_err());
+        assert!(validate_export_output_path(ExportFormat::Csv, &base.join("run.bat")).is_err());
+        assert!(validate_export_output_path(ExportFormat::Csv, Path::new("relative.csv")).is_err());
+        assert!(validate_export_output_path(
+            ExportFormat::Csv,
+            Path::new(r"C:\Windows\System32\evil.csv")
+        )
+        .is_err());
+        assert!(validate_export_output_path(
+            ExportFormat::Json,
+            Path::new(r"c:\Program Files\WatchGame\evil.json")
+        )
+        .is_err());
+    }
 }

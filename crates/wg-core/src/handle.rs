@@ -167,7 +167,8 @@ impl SingleInstanceGuard {
     /// Returns `Ok(None)` when another instance already owns the mutex name.
     pub fn acquire(name: &str) -> io::Result<Option<Self>> {
         let wide = to_wide_null(name);
-        let raw = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+        let sa = crate::security::current_user_security_attributes();
+        let raw = unsafe { CreateMutexW(sa.as_ref().map(|g| g.as_ptr()), false, PCWSTR(wide.as_ptr())) }
             .map_err(win_err_to_io)?;
         let last_err = unsafe { GetLastError() };
         let handle = OwnedWinHandle::from_win32(raw)?;

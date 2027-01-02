@@ -721,6 +721,10 @@ fn check_tier3_api_latest_then_list(
 ) -> Result<Option<UpdateInfo>, String> {
     if include_prerelease {
         let list_res = check_tier3_api_list(agent, ua, current_version, true);
+        if let Ok(best) = list_res {
+            return Ok(best);
+        }
+        let err_list = list_res.err().unwrap_or_default();
         let latest_res = agent
             .get(GITHUB_API_LATEST)
             .set("User-Agent", ua)
@@ -735,17 +739,12 @@ fn check_tier3_api_latest_then_list(
                     .map_err(|_| (None, "解析 GitHub latest release 失败".to_string()))
             })
             .map(|obj| parse_github_release_object(&obj, current_version));
-
-        let mut best = list_res.as_ref().ok().cloned().flatten();
-        if let Ok(Some(latest_info)) = latest_res.as_ref() {
-            best = pick_higher_candidate(best, latest_info.clone());
+        match latest_res {
+            Ok(info) => return Ok(info),
+            Err((_, err_latest)) => {
+                return Err(format!("releases 列表失败({err_list}); latest 失败({err_latest})"));
+            }
         }
-        if best.is_some() || list_res.is_ok() || latest_res.is_ok() {
-            return Ok(best);
-        }
-        let err_list = list_res.err().unwrap_or_default();
-        let err_latest = latest_res.err().map(|(_, m)| m).unwrap_or_default();
-        return Err(format!("releases 列表失败({err_list}); latest 失败({err_latest})"));
     }
 
     match agent
@@ -818,13 +817,58 @@ pub fn check_for_updates(
     let ua = user_agent(current_version);
     let mut best_candidate: Option<UpdateInfo> = None;
 
+    // When prerelease updates are enabled, query the Releases API list first to avoid
+    // guaranteed 404 probes on `/releases/latest` for prerelease-only repositories.
+    if cfg.include_prerelease {
+        let tier3_err = match check_tier3_api_latest_then_list(
+            &agent,
+            &ua,
+            current_version,
+            true,
+        ) {
+            Ok(Some(info)) => {
+                return finalize_check_outcome(&agent, &ua, info, current_version, true);
+            }
+            Ok(None) => return Ok(CheckOutcome::UpToDate),
+            Err(err) => {
+                tracing::debug!(error = %err, "updater tier 3 prerelease list failed; falling back");
+                err
+            }
+        };
+
+        let tier1_err = match check_tier1_redirect(&agent, &ua, current_version) {
+            Ok(info) => {
+                best_candidate = pick_higher_candidate(best_candidate, info);
+                String::new()
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "updater tier 1 skipped/failed in prerelease fallback");
+                err
+            }
+        };
+
+        let tier2_err = match check_tier2_cdn_json(&agent, &ua, current_version) {
+            Ok(info) => {
+                best_candidate = pick_higher_candidate(best_candidate, info);
+                String::new()
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "updater tier 2 skipped/failed in prerelease fallback");
+                err
+            }
+        };
+
+        if let Some(info) = best_candidate {
+            return finalize_check_outcome(&agent, &ua, info, current_version, true);
+        }
+        return Err(format!(
+            "检查更新失败（已尝试 3 条通道）：\n1) {tier1_err}\n2) {tier2_err}\n3) {tier3_err}"
+        ));
+    }
+
     let tier1_err = match check_tier1_redirect(&agent, &ua, current_version) {
         Ok(info) => {
-            if !cfg.include_prerelease {
-                return finalize_check_outcome(&agent, &ua, info, current_version, false);
-            }
-            best_candidate = pick_higher_candidate(best_candidate, info);
-            String::new()
+            return finalize_check_outcome(&agent, &ua, info, current_version, false);
         }
         Err(err) => {
             warn!(error = %err, "updater tier 1 failed");
@@ -834,11 +878,7 @@ pub fn check_for_updates(
 
     let tier2_err = match check_tier2_cdn_json(&agent, &ua, current_version) {
         Ok(info) => {
-            if !cfg.include_prerelease {
-                return finalize_check_outcome(&agent, &ua, info, current_version, false);
-            }
-            best_candidate = pick_higher_candidate(best_candidate, info);
-            String::new()
+            return finalize_check_outcome(&agent, &ua, info, current_version, false);
         }
         Err(err) => {
             warn!(error = %err, "updater tier 2 failed");
@@ -850,7 +890,7 @@ pub fn check_for_updates(
         &agent,
         &ua,
         current_version,
-        cfg.include_prerelease,
+        false,
     ) {
         Ok(Some(info)) => {
             best_candidate = pick_higher_candidate(best_candidate, info);
@@ -874,7 +914,7 @@ pub fn check_for_updates(
             &ua,
             info,
             current_version,
-            cfg.include_prerelease,
+            false,
         );
     }
 

@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wg_core::config::{
-    candidate_data_dirs_from, probe_dir_writable, resolve_default_data_dir_from,
+    candidate_data_dirs_from, OVERLAY_LAYOUT_REV, probe_dir_writable, resolve_default_data_dir_from,
     resolve_portable_data_dir_from, select_writable_data_dir,
 };
 use wg_core::logging::{
@@ -16,14 +16,15 @@ use wg_core::{
     is_current_process_elevated, is_low_integrity_process, is_portable_mode_from,
     is_shell_or_desktop_class, open_process_query_limited, open_process_wait_handle,
     presenting_process_from_children, read_message, write_message, ActiveSessionInfo,
-    AnchorPosition, AppConfig, CancelSignal, CpuMetrics, ExportFormat, FpsMetrics,
+    AlertConfig, AlertState, AnchorPosition, AppConfig, BenchmarkConfig, BenchmarkResult,
+    BenchmarkStatus, CancelSignal, CpuMetrics, ExportFormat, FpsMetrics, FrameTimeHistogram,
     GameDetectionConfig, GpuMetrics, HighResTimer, HudItemConfig, IpcRequest, IpcResponse,
-    JobObjectGuard, MetricsSnapshot, OverlayPreset, OwnedWinHandle, PawnIoStatus, PresentMode,
-    ProcessClassification, ProxyMode, RenderApi, SelfDiagnostics, SensorConfig, SessionDetail,
-    SessionEndReason, SessionSummary, SingleInstanceGuard, StorageStats, TextEdgeStyle,
-    ThemeMode, ThresholdColors, UpdateConfig, UpdateInfo, UpdateStateSnapshot, UpdateStatus,
-    APP_VERSION, GITHUB_REPO, UWP_CORE_CLASS, UWP_FRAME_CLASS,
-    CacheCleanupResult, CacheSummary, ReportConfig, WeatherInfo,
+    JobObjectGuard, MetricsSnapshot, OverlayConfig, OverlayPreset, OwnedWinHandle, PawnIoStatus,
+    PerGameProfile, PresentMode, ProcessClassification, ProxyMode, RenderApi, SelfDiagnostics,
+    SensorConfig, SessionDetail, SessionEndReason, SessionSummary, SingleInstanceGuard,
+    StorageStats, TextEdgeStyle, ThemeMode, ThresholdColors, UpdateConfig, UpdateInfo,
+    UpdateStateSnapshot, UpdateStatus, APP_VERSION, BUILTIN_BLACKLIST_REV, GITHUB_REPO,
+    UWP_CORE_CLASS, UWP_FRAME_CLASS, CacheCleanupResult, CacheSummary, ReportConfig, WeatherInfo,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -221,7 +222,8 @@ fn app_config_toml_round_trip_and_sanitize() {
     let partial = AppConfig::load_from(&partial_path).expect("load partial config");
     assert_eq!(partial.general.sample_interval_ms, 250);
     assert!((partial.overlay.scale - 2.0).abs() < f32::EPSILON);
-    assert!((partial.overlay.bg_opacity - 0.0).abs() < f32::EPSILON);
+    // Old CompactBar configs are migrated once to the high-contrast dark plate default.
+    assert!((partial.overlay.bg_opacity - 0.86).abs() < f32::EPSILON);
     assert!((partial.overlay.offset_x - 0.0).abs() < f32::EPSILON);
     assert!((partial.overlay.offset_y - 600.0).abs() < f32::EPSILON);
     assert!((partial.overlay.corner_radius_px - 14.0).abs() < f32::EPSILON);
@@ -373,6 +375,12 @@ fn ipc_ndjson_round_trip_all_variants() {
         IpcRequest::CancelUpdateDownload,
         IpcRequest::ApplyDownloadedUpdate,
     ];
+    let preview_states = [true, false];
+    for enabled in preview_states {
+        let line = encode_line(&IpcResponse::OverlayPreviewState { enabled }).expect("encode preview state");
+        let decoded: IpcResponse = decode_line(&line).expect("decode preview state");
+        assert!(matches!(decoded, IpcResponse::OverlayPreviewState { enabled: e } if e == enabled));
+    }
 
     for req in requests {
         let line = encode_line(&req).expect("encode request");
@@ -682,7 +690,7 @@ fn overlay_preset_aliases_and_v2_defaults_and_clamping() {
     assert_eq!(cfg.overlay.monitor_name, None);
     assert!((cfg.overlay.corner_radius_px - 8.0).abs() < f32::EPSILON);
     assert!((cfg.overlay.scale - 1.0).abs() < f32::EPSILON);
-    assert!((cfg.overlay.bg_opacity - 0.72).abs() < f32::EPSILON);
+    assert!((cfg.overlay.bg_opacity - 0.86).abs() < f32::EPSILON);
     assert!((cfg.overlay.offset_x - 16.0).abs() < f32::EPSILON);
     assert!((cfg.overlay.offset_y - 16.0).abs() < f32::EPSILON);
     assert_eq!(cfg.sensors, SensorConfig::default());
@@ -717,18 +725,19 @@ fn overlay_preset_aliases_and_v2_defaults_and_clamping() {
         items.session_time,
         items.mouse_hz,
     ];
-    assert_eq!(enabled_flags.iter().filter(|&&v| v).count(), 10);
+    // Lean GamePP-style default set: FPS + CPU/GPU temperature & load only.
+    assert_eq!(enabled_flags.iter().filter(|&&v| v).count(), 5);
     assert!(
         items.fps
-            && items.fps_1_low
-            && items.frame_time
-            && items.frame_time_graph
             && items.cpu_usage
             && items.cpu_temp
             && items.gpu_usage
             && items.gpu_temp
-            && items.gpu_power
-            && items.ram
+            && !items.fps_1_low
+            && !items.frame_time
+            && !items.frame_time_graph
+            && !items.gpu_power
+            && !items.ram
     );
 
     // Lower/upper bounds and non-finite guards.
@@ -767,7 +776,7 @@ fn overlay_preset_aliases_and_v2_defaults_and_clamping() {
     cfg.overlay.corner_radius_px = f32::NAN;
     cfg.sanitize();
     assert!((cfg.overlay.scale - 1.0).abs() < f32::EPSILON);
-    assert!((cfg.overlay.bg_opacity - 0.72).abs() < f32::EPSILON);
+    assert!((cfg.overlay.bg_opacity - 0.86).abs() < f32::EPSILON);
     assert!((cfg.overlay.offset_x - 16.0).abs() < f32::EPSILON);
     assert!((cfg.overlay.offset_y - 16.0).abs() < f32::EPSILON);
     assert!((cfg.overlay.corner_radius_px - 8.0).abs() < f32::EPSILON);
@@ -1130,4 +1139,329 @@ fn new_ipc_variants_and_weather_cache_models_round_trip() {
     let legacy_snap: MetricsSnapshot =
         serde_json::from_value(legacy_val).expect("decode legacy snapshot");
     assert_eq!(legacy_snap.weather, None);
+}
+
+#[test]
+fn legacy_compact_bar_config_migrates_once_to_lean_dark_layout() {
+    let raw = "[overlay]\npreset = \"CompactBar\"\nbg_opacity = 0.45\nbg_blur = true\ntext_edge = \"Shadow\"\n[overlay.items]\nfps = true\ncpu_usage = true\ncpu_clock = true\ncpu_temp = true\ncpu_power = true\ngpu_usage = true\ngpu_temp = true\ngpu_clock = true\ngpu_power = true\nvram = true\n";
+    let mut cfg: AppConfig = toml::from_str(raw).expect("legacy toml");
+    assert_eq!(cfg.overlay.layout_rev, 0, "legacy configs have no layout revision");
+    cfg.sanitize();
+    assert_eq!(cfg.overlay.layout_rev, OVERLAY_LAYOUT_REV);
+    assert!((cfg.overlay.bg_opacity - 0.86).abs() < f32::EPSILON);
+    assert!(!cfg.overlay.bg_blur, "frosted layering must be dropped for crisp CompactBar text");
+    assert_eq!(cfg.overlay.text_edge, TextEdgeStyle::Auto);
+    assert!(cfg.overlay.items.fps && cfg.overlay.items.cpu_temp && cfg.overlay.items.cpu_usage);
+    assert!(cfg.overlay.items.gpu_temp && cfg.overlay.items.gpu_usage);
+    assert!(!cfg.overlay.items.cpu_clock && !cfg.overlay.items.vram);
+    assert!(!cfg.overlay.items.fps_1_low && !cfg.overlay.items.frame_time_graph);
+
+    // Migration is one-shot: a user re-enabling optional metrics keeps them on later loads.
+    cfg.overlay.items.cpu_clock = true;
+    let toml_text = toml::to_string_pretty(&cfg).expect("serialize");
+    let mut reloaded: AppConfig = toml::from_str(&toml_text).expect("reload");
+    reloaded.sanitize();
+    assert!(reloaded.overlay.items.cpu_clock, "explicit opt-in after migration must stick");
+    assert!((reloaded.overlay.bg_opacity - 0.86).abs() < f32::EPSILON);
+}
+
+#[test]
+fn legacy_blacklist_migrates_incrementally_once_and_preserves_user_entries() {
+    let raw = r#"
+[game_detection]
+whitelist_exes = ["MyIndieGame.exe", "StarRail.exe"]
+blacklist_exes = [
+    "WatchGame.exe",
+    "GamePPLite.exe",
+    "scrshot.exe",
+    "DeepSeek Harness.exe",
+    "electron.exe",
+    "Code.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "explorer.exe",
+    "dwm.exe",
+    "CustomBlockedTool.exe"
+]
+"#;
+    let mut cfg: AppConfig = toml::from_str(raw).expect("parse legacy blacklist");
+    assert_eq!(cfg.game_detection.builtin_blacklist_rev, 0);
+    cfg.sanitize();
+    assert_eq!(cfg.game_detection.builtin_blacklist_rev, BUILTIN_BLACKLIST_REV);
+    assert_eq!(
+        cfg.game_detection.whitelist_exes,
+        vec!["MyIndieGame.exe", "StarRail.exe"],
+        "user whitelist must not be deleted or overwritten"
+    );
+    assert!(cfg
+        .game_detection
+        .blacklist_exes
+        .iter()
+        .any(|e| e == "CustomBlockedTool.exe"));
+
+    for expected in [
+        "Weixin.exe",
+        "WeChat.exe",
+        "QQNT.exe",
+        "Feishu.exe",
+        "Lark.exe",
+        "DingTalk.exe",
+        "Cursor.exe",
+        "Antigravity.exe",
+        "Trae.exe",
+        "Windsurf.exe",
+        "Notion.exe",
+        "Obsidian.exe",
+        "rustyfiles.exe",
+        "argus-admin.exe",
+        "Snipaste.exe",
+        "PixPin.exe",
+        "ShareX.exe",
+        "Everything.exe",
+        "wps.exe",
+        "WINWORD.EXE",
+        "EXCEL.EXE",
+        "POWERPNT.EXE",
+        "cloudmusic.exe",
+        "QQMusic.exe",
+        "Bilibili.exe",
+        "v2rayN.exe",
+        "mihomo.exe",
+        "Clash Verge.exe",
+    ] {
+        assert!(
+            cfg.game_detection
+                .blacklist_exes
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(expected)),
+            "migrated blacklist missing {expected}"
+        );
+    }
+
+    // Re-running sanitize must not duplicate entries.
+    let count_after_first = cfg.game_detection.blacklist_exes.len();
+    cfg.sanitize();
+    assert_eq!(cfg.game_detection.blacklist_exes.len(), count_after_first);
+
+    // One-shot semantics: user manually removing a default entry after rev bump keeps it removed.
+    cfg.game_detection
+        .blacklist_exes
+        .retain(|e| !e.eq_ignore_ascii_case("Weixin.exe"));
+    let saved = toml::to_string_pretty(&cfg).expect("serialize");
+    let mut reloaded: AppConfig = toml::from_str(&saved).expect("reload");
+    reloaded.sanitize();
+    assert_eq!(reloaded.game_detection.builtin_blacklist_rev, BUILTIN_BLACKLIST_REV);
+    assert!(
+        !reloaded
+            .game_detection
+            .blacklist_exes
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case("Weixin.exe")),
+        "deleted default entry must not be re-added after migration rev"
+    );
+    assert!(reloaded
+        .game_detection
+        .blacklist_exes
+        .iter()
+        .any(|e| e == "CustomBlockedTool.exe"));
+}
+
+#[test]
+fn alert_benchmark_and_per_game_profile_compat_sanitize_and_apply() {
+    let legacy: AppConfig =
+        toml::from_str("[general]\nsample_interval_ms = 1000\n").expect("decode legacy");
+    assert_eq!(legacy.alerts, AlertConfig::default());
+    assert!(legacy.alerts.enabled);
+    assert!(!legacy.alerts.tray_notify);
+    assert!((legacy.alerts.cpu_temp_threshold_c - 88.0).abs() < f32::EPSILON);
+    assert!((legacy.alerts.gpu_temp_threshold_c - 85.0).abs() < f32::EPSILON);
+    assert!((legacy.alerts.low_fps_threshold - 30.0).abs() < f32::EPSILON);
+    assert_eq!(legacy.alerts.cooldown_secs, 60);
+
+    assert_eq!(legacy.benchmark, BenchmarkConfig::default());
+    assert_eq!(legacy.benchmark.hotkey_benchmark, "Ctrl+Shift+B");
+    assert_eq!(legacy.benchmark.default_duration_secs, 60);
+    assert!(legacy.benchmark.auto_save_history);
+    assert!(legacy.per_game_profiles.is_empty());
+
+    let mut cfg = legacy;
+    cfg.alerts.cpu_temp_threshold_c = 150.0;
+    cfg.alerts.gpu_temp_threshold_c = 20.0;
+    cfg.alerts.low_fps_threshold = 500.0;
+    cfg.alerts.cooldown_secs = 2;
+    cfg.benchmark.hotkey_benchmark = "  Ctrl+Alt+B  ".to_string();
+    cfg.benchmark.default_duration_secs = 9999;
+    cfg.per_game_profiles = vec![
+        PerGameProfile {
+            exe_name: "  StarRail.exe  ".to_string(),
+            preset: Some(OverlayPreset::MinimalFps),
+            anchor: Some(AnchorPosition::TopCenter),
+            bg_opacity: Some(1.8),
+            scale: Some(0.5),
+            enabled: Some(false),
+        },
+        PerGameProfile {
+            exe_name: "cs2.exe".to_string(),
+            preset: None,
+            anchor: None,
+            bg_opacity: Some(f32::NAN),
+            scale: Some(f32::INFINITY),
+            enabled: None,
+        },
+        PerGameProfile {
+            exe_name: "   ".to_string(),
+            ..Default::default()
+        },
+    ];
+    cfg.sanitize();
+
+    assert!((cfg.alerts.cpu_temp_threshold_c - 110.0).abs() < f32::EPSILON);
+    assert!((cfg.alerts.gpu_temp_threshold_c - 50.0).abs() < f32::EPSILON);
+    assert!((cfg.alerts.low_fps_threshold - 240.0).abs() < f32::EPSILON);
+    assert_eq!(cfg.alerts.cooldown_secs, 10);
+    assert_eq!(cfg.benchmark.hotkey_benchmark, "Ctrl+Alt+B");
+    assert_eq!(cfg.benchmark.default_duration_secs, 600);
+    assert_eq!(cfg.per_game_profiles.len(), 2);
+
+    let star = cfg
+        .resolve_profile(r"D:\Games\StarRail\starrail.exe")
+        .expect("case-insensitive basename lookup");
+    assert_eq!(star.bg_opacity, Some(1.0));
+    assert_eq!(star.scale, Some(0.75));
+    assert!(cfg.resolve_profile("Unknown.exe").is_none());
+
+    let base = OverlayConfig {
+        preset: OverlayPreset::DetailedCard,
+        anchor: AnchorPosition::BottomLeft,
+        bg_opacity: 0.72,
+        scale: 1.25,
+        enabled: true,
+        offset_x: 42.0,
+        ..Default::default()
+    };
+
+    let overridden = PerGameProfile::apply_profile(&base, star);
+    assert_eq!(overridden.preset, OverlayPreset::MinimalFps);
+    assert_eq!(overridden.anchor, AnchorPosition::TopCenter);
+    assert!((overridden.bg_opacity - 1.0).abs() < f32::EPSILON);
+    assert!((overridden.scale - 0.75).abs() < f32::EPSILON);
+    assert!(!overridden.enabled);
+    assert!((overridden.offset_x - 42.0).abs() < f32::EPSILON, "untouched fields persist");
+
+    let cs2 = cfg.resolve_profile("CS2.EXE").expect("cs2 profile");
+    assert_eq!(cs2.bg_opacity, None);
+    assert_eq!(cs2.scale, None);
+    let unchanged = PerGameProfile::apply_profile(&base, cs2);
+    assert_eq!(unchanged, base);
+
+    // Non-finite values on alerts sanitize to defaults, and TOML round-trip preserves everything.
+    cfg.alerts.cpu_temp_threshold_c = f32::NAN;
+    cfg.alerts.gpu_temp_threshold_c = f32::INFINITY;
+    cfg.alerts.low_fps_threshold = f32::NEG_INFINITY;
+    cfg.alerts.cooldown_secs = 9999;
+    cfg.sanitize();
+    assert!((cfg.alerts.cpu_temp_threshold_c - 88.0).abs() < f32::EPSILON);
+    assert!((cfg.alerts.gpu_temp_threshold_c - 85.0).abs() < f32::EPSILON);
+    assert!((cfg.alerts.low_fps_threshold - 30.0).abs() < f32::EPSILON);
+    assert_eq!(cfg.alerts.cooldown_secs, 600);
+
+    let toml_text = toml::to_string_pretty(&cfg).expect("serialize full cfg");
+    let reloaded: AppConfig = toml::from_str(&toml_text).expect("reload full cfg");
+    assert_eq!(reloaded, cfg);
+}
+
+#[test]
+fn benchmark_alert_models_and_new_ipc_variants_round_trip() {
+    let empty_hist = FrameTimeHistogram::default();
+    assert_eq!(empty_hist.total(), 0);
+    assert_eq!(empty_hist.bucket_pcts(), [0.0; 4]);
+
+    let hist = FrameTimeHistogram {
+        under_8_3_ms: 50,
+        ms_8_3_to_16_7: 30,
+        ms_16_7_to_33_3: 15,
+        over_33_3_ms: 5,
+    };
+    assert_eq!(hist.total(), 100);
+    assert_eq!(hist.bucket_pcts(), [50.0, 30.0, 15.0, 5.0]);
+
+    let alert = AlertState::default();
+    assert!(!alert.any());
+    assert!(AlertState {
+        gpu_overheat: true,
+        ..Default::default()
+    }
+    .any());
+
+    // Legacy MetricsSnapshot / SessionSummary without new fields deserialize with defaults.
+    let mut snap_val = serde_json::to_value(MetricsSnapshot::default()).expect("snap to json");
+    let snap_obj = snap_val.as_object_mut().expect("object");
+    snap_obj.remove("benchmark");
+    snap_obj.remove("alerts");
+    let snap_back: MetricsSnapshot = serde_json::from_value(snap_val).expect("legacy snap");
+    assert!(!snap_back.benchmark.active);
+    assert!(!snap_back.alerts.any());
+
+    let mut sum_val = serde_json::to_value(SessionSummary::default()).expect("summary to json");
+    sum_val.as_object_mut().expect("object").remove("is_benchmark");
+    let sum_back: SessionSummary = serde_json::from_value(sum_val).expect("legacy summary");
+    assert!(!sum_back.is_benchmark);
+
+    let reqs = vec![
+        IpcRequest::StartBenchmark {
+            duration_secs: Some(60),
+        },
+        IpcRequest::StartBenchmark {
+            duration_secs: None,
+        },
+        IpcRequest::StopBenchmark,
+        IpcRequest::SetOverlayPreset(OverlayPreset::DetailedCard),
+        IpcRequest::ExportDiagnostics {
+            output_path: r"C:\tmp\diag.json".to_string(),
+        },
+    ];
+    for req in reqs {
+        let line = encode_line(&req).expect("encode req");
+        let back: IpcRequest = decode_line(&line).expect("decode req");
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    let status = BenchmarkStatus {
+        active: true,
+        target_exe: Some("cs2.exe".to_string()),
+        elapsed_secs: 12.5,
+        remaining_secs: Some(47.5),
+        frame_count: 2400,
+        last_result: Some(BenchmarkResult {
+            exe_name: "cs2.exe".to_string(),
+            duration_secs: 60.0,
+            sample_count: 11_000,
+            avg_fps: 183.3,
+            fps_1_low: 120.5,
+            fps_01_low: 95.0,
+            p95_ft_ms: 8.2,
+            p99_ft_ms: 10.4,
+            stutter_pct: 0.4,
+            histogram: hist,
+            finished_unix_ms: 1_760_000_060_000,
+        }),
+    };
+    let resps = vec![
+        IpcResponse::Benchmark(status),
+        IpcResponse::DiagnosticsExported {
+            path: r"C:\tmp\diag.json".to_string(),
+            bytes: 4096,
+        },
+    ];
+    for resp in resps {
+        let line = encode_line(&resp).expect("encode resp");
+        let back: IpcResponse = decode_line(&line).expect("decode resp");
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&resp).unwrap()
+        );
+    }
 }

@@ -40,6 +40,7 @@ tray-icon = "0.20"
 ureq = { version = "2", features = ["socks-proxy"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
+png = "0.17"
 
 [profile.release]
 lto = "thin"

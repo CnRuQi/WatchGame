@@ -141,10 +141,10 @@ impl Default for HudItemConfig {
     fn default() -> Self {
         Self {
             fps: true,
-            fps_1_low: true,
+            fps_1_low: false,
             fps_01_low: false,
-            frame_time: true,
-            frame_time_graph: true,
+            frame_time: false,
+            frame_time_graph: false,
             cpu_usage: true,
             cpu_pe_cores: false,
             cpu_clock: false,
@@ -153,10 +153,10 @@ impl Default for HudItemConfig {
             gpu_usage: true,
             gpu_temp: true,
             gpu_clock: false,
-            gpu_power: true,
+            gpu_power: false,
             gpu_fan: false,
             vram: false,
-            ram: true,
+            ram: false,
             network: false,
             disk_temp: false,
             session_time: false,
@@ -233,7 +233,15 @@ pub struct OverlayConfig {
     pub hotkey_cycle_preset: String,
     pub items: HudItemConfig,
     pub colors: ThresholdColors,
+    /// Layout revision. Old CompactBar configs (rev < 2) are migrated once to the lean,
+    /// high-contrast GamePP-style defaults because the previous rainbow/frosted look was
+    /// unreadable over gameplay.
+    #[serde(default)]
+    pub layout_rev: u32,
 }
+
+/// Current overlay layout revision.
+pub const OVERLAY_LAYOUT_REV: u32 = 2;
 
 impl Default for OverlayConfig {
     fn default() -> Self {
@@ -246,7 +254,7 @@ impl Default for OverlayConfig {
             offset_x: 16.0,
             offset_y: 16.0,
             scale: 1.0,
-            bg_opacity: 0.72,
+            bg_opacity: 0.86,
             bg_blur: false,
             font_family: String::new(),
             font_size_delta: 0.0,
@@ -260,6 +268,7 @@ impl Default for OverlayConfig {
             hotkey_cycle_preset: default_hotkey_cycle_preset(),
             items: HudItemConfig::default(),
             colors: ThresholdColors::default(),
+            layout_rev: OVERLAY_LAYOUT_REV,
         }
     }
 }
@@ -278,12 +287,172 @@ impl ProcessClassification {
     }
 }
 
+/// Current built-in blacklist revision. Older configs (rev < `BUILTIN_BLACKLIST_REV`) receive a
+/// one-time case-insensitive union merge of default blacklist entries without removing user rules.
+pub const BUILTIN_BLACKLIST_REV: u32 = 2;
+
+fn default_blacklist_exes() -> Vec<String> {
+    vec![
+        // Monitoring & overlay tools
+        "WatchGame.exe",
+        "GamePPLite.exe",
+        "scrshot.exe",
+        "DeepSeek Harness.exe",
+        "PresentMon.exe",
+        "CapFrameX.exe",
+        "RTSS.exe",
+        "MSIAfterburner.exe",
+        "HWiNFO64.exe",
+        "NVIDIA Overlay.exe",
+        "NVIDIA Share.exe",
+        "NVIDIA App.exe",
+        "AMDRSServ.exe",
+        "AMDRSSrcExt.exe",
+        "RadeonSoftware.exe",
+        "GameBar.exe",
+        "OverwolfBrowser.exe",
+        "obs64.exe",
+        "obs-browser-page.exe",
+        // Windows shell & system processes
+        "explorer.exe",
+        "dwm.exe",
+        "ApplicationFrameHost.exe",
+        "SearchHost.exe",
+        "ShellExperienceHost.exe",
+        "StartMenuExperienceHost.exe",
+        "TextInputHost.exe",
+        "SystemSettings.exe",
+        "Taskmgr.exe",
+        "RuntimeBroker.exe",
+        "svchost.exe",
+        "cmd.exe",
+        "conhost.exe",
+        "WindowsTerminal.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "rundll32.exe",
+        "tabtip.exe",
+        // Browsers, WebView2 & Electron
+        "chrome.exe",
+        "msedge.exe",
+        "msedgewebview2.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "electron.exe",
+        "iexplore.exe",
+        // IDE, AI editors, notes, chat, office & media
+        "Code.exe",
+        "Code - Insiders.exe",
+        "devenv.exe",
+        "Cursor.exe",
+        "Antigravity.exe",
+        "Trae.exe",
+        "Windsurf.exe",
+        "Notion.exe",
+        "Obsidian.exe",
+        "idea64.exe",
+        "clion64.exe",
+        "rider64.exe",
+        "pycharm64.exe",
+        "goland64.exe",
+        "webstorm64.exe",
+        "sublime_text.exe",
+        "zed.exe",
+        "Postman.exe",
+        "Discord.exe",
+        "DiscordCanary.exe",
+        "DiscordPTB.exe",
+        "Teams.exe",
+        "Slack.exe",
+        "Telegram.exe",
+        "WeChat.exe",
+        "Weixin.exe",
+        "WeChatAppEx.exe",
+        "WXWork.exe",
+        "QQ.exe",
+        "QQNT.exe",
+        "TIM.exe",
+        "Feishu.exe",
+        "Lark.exe",
+        "DingTalk.exe",
+        "wps.exe",
+        "wpp.exe",
+        "et.exe",
+        "WINWORD.EXE",
+        "EXCEL.EXE",
+        "POWERPNT.EXE",
+        "Spotify.exe",
+        "cloudmusic.exe",
+        "QQMusic.exe",
+        "Bilibili.exe",
+        "vlc.exe",
+        "mpv.exe",
+        "PotPlayerMini64.exe",
+        "PotPlayerMini.exe",
+        // Desktop utilities, file/task managers & proxy clients
+        "rustyfiles.exe",
+        "argus-admin.exe",
+        "argus-service.exe",
+        "Snipaste.exe",
+        "PixPin.exe",
+        "ShareX.exe",
+        "Everything.exe",
+        "Listary.exe",
+        "SystemInformer.exe",
+        "ProcessHacker.exe",
+        "procexp.exe",
+        "procexp64.exe",
+        "MiSmartShareHandoff.exe",
+        "MiSmartShareHost.exe",
+        "PowerToys.Settings.exe",
+        "PowerToys.Peek.UI.exe",
+        "v2rayN.exe",
+        "mihomo.exe",
+        "Clash Verge.exe",
+        // Game platform launchers & web helpers
+        "steam.exe",
+        "steamwebhelper.exe",
+        "EpicGamesLauncher.exe",
+        "EpicWebHelper.exe",
+        "EpicOnlineServicesUIHelper.exe",
+        "Battle.net.exe",
+        "EADesktop.exe",
+        "EACefSubProcess.exe",
+        "EALauncher.exe",
+        "EALaunchHelper.exe",
+        "GalaxyClient.exe",
+        "GalaxyClient Helper.exe",
+        "UbisoftGameLauncher64.exe",
+        "UplayWebCore.exe",
+        "Origin.exe",
+        "XboxApp.exe",
+        "XboxPcApp.exe",
+        "LeagueClient.exe",
+        "LeagueClientUxRender.exe",
+        "REDlauncher.exe",
+        "REDprelauncher.exe",
+        "SocialClubHelper.exe",
+        "HYP.exe",
+        // Remote streaming & virtual display clients
+        "parsecd.exe",
+        "AnyDesk.exe",
+        "GameViewer.exe",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameDetectionConfig {
     pub whitelist_exes: Vec<String>,
     pub custom_game_paths: Vec<String>,
     pub blacklist_exes: Vec<String>,
+    #[serde(default)]
+    pub builtin_blacklist_rev: u32,
     pub virtual_adapter_keywords: Vec<String>,
     pub allow_heuristic_dxgi_fullscreen: bool,
     #[serde(default = "default_true")]
@@ -367,104 +536,8 @@ impl Default for GameDetectionConfig {
             .map(String::from)
             .collect(),
             custom_game_paths: Vec::new(),
-            blacklist_exes: vec![
-                // Monitoring & overlay tools
-                "WatchGame.exe",
-                "GamePPLite.exe",
-                "scrshot.exe",
-                "DeepSeek Harness.exe",
-                "PresentMon.exe",
-                "CapFrameX.exe",
-                "RTSS.exe",
-                "MSIAfterburner.exe",
-                "HWiNFO64.exe",
-                "NVIDIA Overlay.exe",
-                "NVIDIA Share.exe",
-                "NVIDIA App.exe",
-                "AMDRSServ.exe",
-                "AMDRSSrcExt.exe",
-                "RadeonSoftware.exe",
-                "GameBar.exe",
-                "OverwolfBrowser.exe",
-                "obs64.exe",
-                "obs-browser-page.exe",
-                // Windows shell & system processes
-                "explorer.exe",
-                "dwm.exe",
-                "ApplicationFrameHost.exe",
-                "SearchHost.exe",
-                "ShellExperienceHost.exe",
-                "StartMenuExperienceHost.exe",
-                "TextInputHost.exe",
-                "SystemSettings.exe",
-                "Taskmgr.exe",
-                "RuntimeBroker.exe",
-                "svchost.exe",
-                "cmd.exe",
-                "conhost.exe",
-                "WindowsTerminal.exe",
-                "powershell.exe",
-                "pwsh.exe",
-                "rundll32.exe",
-                "tabtip.exe",
-                // Browsers, WebView2 & Electron
-                "chrome.exe",
-                "msedge.exe",
-                "msedgewebview2.exe",
-                "firefox.exe",
-                "brave.exe",
-                "opera.exe",
-                "vivaldi.exe",
-                "electron.exe",
-                "iexplore.exe",
-                // IDE, chat, office & media
-                "Code.exe",
-                "Code - Insiders.exe",
-                "devenv.exe",
-                "Discord.exe",
-                "DiscordCanary.exe",
-                "DiscordPTB.exe",
-                "Teams.exe",
-                "Slack.exe",
-                "Telegram.exe",
-                "Spotify.exe",
-                "vlc.exe",
-                "mpv.exe",
-                "PotPlayerMini64.exe",
-                "WeChat.exe",
-                "QQ.exe",
-                // Game platform launchers & web helpers
-                "steam.exe",
-                "steamwebhelper.exe",
-                "EpicGamesLauncher.exe",
-                "EpicWebHelper.exe",
-                "EpicOnlineServicesUIHelper.exe",
-                "Battle.net.exe",
-                "EADesktop.exe",
-                "EACefSubProcess.exe",
-                "EALauncher.exe",
-                "EALaunchHelper.exe",
-                "GalaxyClient.exe",
-                "GalaxyClient Helper.exe",
-                "UbisoftGameLauncher64.exe",
-                "UplayWebCore.exe",
-                "Origin.exe",
-                "XboxApp.exe",
-                "XboxPcApp.exe",
-                "LeagueClient.exe",
-                "LeagueClientUxRender.exe",
-                "REDlauncher.exe",
-                "REDprelauncher.exe",
-                "SocialClubHelper.exe",
-                "HYP.exe",
-                // Remote streaming & virtual display clients
-                "parsecd.exe",
-                "AnyDesk.exe",
-                "GameViewer.exe",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
+            blacklist_exes: default_blacklist_exes(),
+            builtin_blacklist_rev: BUILTIN_BLACKLIST_REV,
             virtual_adapter_keywords: vec![
                 "GameViewer",
                 "MuMu",
@@ -732,6 +805,82 @@ impl Default for GeneralConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertConfig {
+    pub enabled: bool,
+    pub cpu_temp_threshold_c: f32,
+    pub gpu_temp_threshold_c: f32,
+    pub low_fps_threshold: f32,
+    pub tray_notify: bool,
+    pub cooldown_secs: u32,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cpu_temp_threshold_c: 88.0,
+            gpu_temp_threshold_c: 85.0,
+            low_fps_threshold: 30.0,
+            tray_notify: false,
+            cooldown_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BenchmarkConfig {
+    pub hotkey_benchmark: String,
+    pub default_duration_secs: u32,
+    pub auto_save_history: bool,
+}
+
+impl Default for BenchmarkConfig {
+    fn default() -> Self {
+        Self {
+            hotkey_benchmark: "Ctrl+Shift+B".to_string(),
+            default_duration_secs: 60,
+            auto_save_history: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PerGameProfile {
+    pub exe_name: String,
+    pub preset: Option<OverlayPreset>,
+    pub anchor: Option<AnchorPosition>,
+    pub bg_opacity: Option<f32>,
+    pub scale: Option<f32>,
+    pub enabled: Option<bool>,
+}
+
+impl PerGameProfile {
+    /// Apply non-`None` per-game overrides onto a clone of the base overlay configuration.
+    pub fn apply_profile(base: &OverlayConfig, profile: &PerGameProfile) -> OverlayConfig {
+        let mut out = base.clone();
+        if let Some(preset) = profile.preset {
+            out.preset = preset;
+        }
+        if let Some(anchor) = profile.anchor {
+            out.anchor = anchor;
+        }
+        if let Some(opacity) = profile.bg_opacity.filter(|v| v.is_finite()) {
+            out.bg_opacity = opacity.clamp(0.0, 1.0);
+        }
+        if let Some(scale) = profile.scale.filter(|v| v.is_finite()) {
+            out.scale = scale.clamp(0.75, 2.0);
+        }
+        if let Some(enabled) = profile.enabled {
+            out.enabled = enabled;
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppConfig {
@@ -743,6 +892,12 @@ pub struct AppConfig {
     pub sensors: SensorConfig,
     #[serde(default)]
     pub reports: ReportConfig,
+    #[serde(default)]
+    pub alerts: AlertConfig,
+    #[serde(default)]
+    pub benchmark: BenchmarkConfig,
+    #[serde(default)]
+    pub per_game_profiles: Vec<PerGameProfile>,
 }
 
 /// Directory containing the currently running executable.
@@ -898,7 +1053,42 @@ impl AppConfig {
             .unwrap_or_else(|| Self::default_data_dir().join("watchgame.db"))
     }
 
+    /// Look up a per-game overlay profile by exact executable basename (case-insensitive).
+    pub fn resolve_profile(&self, exe_name: &str) -> Option<&PerGameProfile> {
+        let target = extract_exe_basename(exe_name);
+        if target.is_empty() {
+            return None;
+        }
+        self.per_game_profiles.iter().find(|p| {
+            let candidate = extract_exe_basename(&p.exe_name);
+            !candidate.is_empty() && candidate.eq_ignore_ascii_case(target)
+        })
+    }
+
     pub fn sanitize(&mut self) {
+        // One-time visual migration for pre-redesign CompactBar configurations.
+        if self.overlay.preset == OverlayPreset::CompactBar && self.overlay.layout_rev < OVERLAY_LAYOUT_REV {
+            let defaults = OverlayConfig::default();
+            self.overlay.items = defaults.items.clone();
+            self.overlay.bg_opacity = defaults.bg_opacity;
+            self.overlay.bg_blur = false;
+            self.overlay.text_edge = defaults.text_edge;
+            self.overlay.layout_rev = OVERLAY_LAYOUT_REV;
+        }
+        // One-time incremental union merge for legacy blacklist configurations.
+        if self.game_detection.builtin_blacklist_rev < BUILTIN_BLACKLIST_REV {
+            for entry in default_blacklist_exes() {
+                if !self
+                    .game_detection
+                    .blacklist_exes
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&entry))
+                {
+                    self.game_detection.blacklist_exes.push(entry);
+                }
+            }
+            self.game_detection.builtin_blacklist_rev = BUILTIN_BLACKLIST_REV;
+        }
         self.general.sample_interval_ms = self.general.sample_interval_ms.clamp(250, 10_000);
         self.general.slow_sensor_interval_secs =
             self.general.slow_sensor_interval_secs.clamp(5, 300);
@@ -911,7 +1101,7 @@ impl AppConfig {
         self.overlay.bg_opacity = if self.overlay.bg_opacity.is_finite() {
             self.overlay.bg_opacity.clamp(0.0, 1.0)
         } else {
-            0.72
+            0.86
         };
         self.overlay.font_family = self.overlay.font_family.trim().to_string();
         self.overlay.font_size_delta = if self.overlay.font_size_delta.is_finite() {
@@ -947,6 +1137,36 @@ impl AppConfig {
         self.update.custom_proxy_url = self.update.custom_proxy_url.trim().to_string();
         self.reports.weather_city = self.reports.weather_city.trim().to_string();
         self.reports.weather_refresh_mins = self.reports.weather_refresh_mins.clamp(10, 180);
+        self.alerts.cpu_temp_threshold_c = if self.alerts.cpu_temp_threshold_c.is_finite() {
+            self.alerts.cpu_temp_threshold_c.clamp(50.0, 110.0)
+        } else {
+            88.0
+        };
+        self.alerts.gpu_temp_threshold_c = if self.alerts.gpu_temp_threshold_c.is_finite() {
+            self.alerts.gpu_temp_threshold_c.clamp(50.0, 105.0)
+        } else {
+            85.0
+        };
+        self.alerts.low_fps_threshold = if self.alerts.low_fps_threshold.is_finite() {
+            self.alerts.low_fps_threshold.clamp(0.0, 240.0)
+        } else {
+            30.0
+        };
+        self.alerts.cooldown_secs = self.alerts.cooldown_secs.clamp(10, 600);
+        self.benchmark.hotkey_benchmark = self.benchmark.hotkey_benchmark.trim().to_string();
+        self.benchmark.default_duration_secs = self.benchmark.default_duration_secs.clamp(0, 600);
+        for profile in &mut self.per_game_profiles {
+            profile.exe_name = profile.exe_name.trim().to_string();
+            profile.bg_opacity = profile
+                .bg_opacity
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0));
+            profile.scale = profile
+                .scale
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.75, 2.0));
+        }
+        self.per_game_profiles.retain(|p| !p.exe_name.is_empty());
     }
 
     /// Load TOML configuration from `path`. Missing files yield `AppConfig::default()`.

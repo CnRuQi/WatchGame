@@ -5,7 +5,10 @@ use std::time::Instant;
 use wg_core::handle::open_process_query_limited;
 use wg_core::model::ProcessEntry;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{CloseHandle, FILETIME};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::ProcessStatus::{
     K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     PROCESS_MEMORY_COUNTERS_EX,
@@ -79,6 +82,7 @@ impl ProcessScanner {
 
         let mut entries = Vec::with_capacity(pid_count.min(256));
         let cpu_count = self.logical_cpu_count.max(1) as u128;
+        let thread_counts = query_thread_counts();
 
         for i in 0..pid_count {
             let pid = self.pid_buf[i];
@@ -158,7 +162,7 @@ impl ProcessScanner {
                 exe_path,
                 cpu_pct,
                 memory_mb,
-                thread_count: 0,
+                thread_count: thread_counts.get(&pid).copied().unwrap_or(0),
             });
         }
 
@@ -213,4 +217,25 @@ impl ProcessScanner {
         }
         None
     }
+}
+
+/// Enumerate per-process thread counts with one short-lived Toolhelp snapshot. The handle is
+/// closed before returning; counts are joined onto the K32EnumProcesses result by PID.
+fn query_thread_counts() -> HashMap<u32, u32> {
+    let mut counts = HashMap::with_capacity(256);
+    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(h) if !h.is_invalid() => h,
+        _ => return counts,
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while ok {
+        counts.insert(entry.th32ProcessID, entry.cntThreads);
+        ok = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    counts
 }

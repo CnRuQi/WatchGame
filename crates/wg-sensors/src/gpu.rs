@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::mem::size_of;
 use std::time::{Duration, Instant};
@@ -11,10 +12,15 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 
+use crate::cpu::{
+    is_valid_pdh_status, read_wide_cstr_bounded, OwnedPdhQuery, PdhFmtCounterValueItemW,
+    PDH_ARRAY_INIT_U64_LEN, PDH_FMT_DOUBLE, PDH_FMT_NOCAP100, PDH_MIN_PRIME_DELAY,
+};
 use crate::engine::MetricSource;
 
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 const DEBUG_LOG_INTERVAL: Duration = Duration::from_secs(1);
+const PDH_GPU_ENGINE_UTIL_PATH: &str = r"\GPU Engine(*)\Utilization Percentage";
 
 // NVML constants
 const NVML_SUCCESS: i32 = 0;
@@ -27,6 +33,8 @@ const NVML_VALUE_TYPE_UNSIGNED_INT: u32 = 1;
 
 // NVAPI public interface IDs
 const NVAPI_OK: i32 = 0;
+const NVAPI_NOT_SUPPORTED: i32 = -104;
+const NVAPI_NO_IMPLEMENTATION: i32 = -106;
 const NVAPI_ID_INITIALIZE: u32 = 0x0150_E828;
 const NVAPI_ID_UNLOAD: u32 = 0xD22B_DD7E;
 const NVAPI_ID_ENUM_PHYSICAL_GPUS: u32 = 0xE5AC_921F;
@@ -860,10 +868,165 @@ type NvApiGpuGetAllClockFrequenciesFn =
     unsafe extern "system" fn(usize, *mut NvGpuClockFrequenciesV2) -> i32;
 type NvApiGpuGetTachReadingFn = unsafe extern "system" fn(usize, *mut u32) -> i32;
 
+/// Return `true` when `NvAPI_GPU_GetTachReading` reports an unsupported hardware/EC error code.
+#[inline]
+pub fn is_nvapi_tach_unsupported(rc: i32) -> bool {
+    matches!(rc, NVAPI_NOT_SUPPORTED | NVAPI_NO_IMPLEMENTATION)
+}
+
+/// Parse a PDH `\GPU Engine(*)` instance name into `(adapter_luid, engtype_lower)`.
+///
+/// Uses `rsplit_once("_engtype_")` so suffixes containing underscores (e.g. `security_1`,
+/// `video_decode`) are preserved intact rather than truncated.
+pub fn parse_gpu_engine_instance(name: &str) -> Option<(i64, String)> {
+    let lower = name.trim().to_ascii_lowercase();
+    let (prefix, engtype) = lower.rsplit_once("_engtype_")?;
+    if engtype.is_empty() {
+        return None;
+    }
+
+    let luid_start = prefix.find("_luid_0x")?;
+    let after_luid = &prefix[luid_start + "_luid_0x".len()..];
+    let (high_str, rest) = after_luid.split_once('_')?;
+    let after_low_prefix = rest.strip_prefix("0x")?;
+    let low_str = after_low_prefix
+        .split_once('_')
+        .map_or(after_low_prefix, |(low, _)| low);
+
+    let high = u32::from_str_radix(high_str, 16).ok()?;
+    let low = u32::from_str_radix(low_str, 16).ok()?;
+    let luid = ((high as i32 as i64) << 32) | (low as i64);
+    Some((luid, engtype.to_string()))
+}
+
+/// Aggregate `(luid, engtype, pct)` engine samples into per-LUID total utilization (`0.0..=100.0`).
+///
+/// Mirrors Windows Task Manager semantics: sum across PIDs per `(luid, engtype_lower)`, then take
+/// the maximum engine sum for each `luid`.
+pub fn aggregate_gpu_engine_utilization(samples: &[(i64, &str, f64)]) -> HashMap<i64, f32> {
+    let mut totals: HashMap<(i64, String), f64> = HashMap::new();
+    for &(luid, engtype, pct) in samples {
+        if !pct.is_finite() || pct < 0.0 || engtype.is_empty() {
+            continue;
+        }
+        *totals
+            .entry((luid, engtype.to_ascii_lowercase()))
+            .or_insert(0.0) += pct;
+    }
+    let mut per_luid: HashMap<i64, f32> = HashMap::new();
+    for ((luid, _), sum) in totals {
+        let clamped = sum.clamp(0.0, 100.0) as f32;
+        per_luid
+            .entry(luid)
+            .and_modify(|prev| *prev = prev.max(clamped))
+            .or_insert(clamped);
+    }
+    per_luid
+}
+
+/// Non-admin PDH fallback collector for `\GPU Engine(*)\Utilization Percentage` (AMD/Intel/Other).
+struct PdhGpuEngineCollector {
+    query: OwnedPdhQuery,
+    counter: usize,
+    array_buf: Vec<u64>,
+    name_scratch: String,
+    totals: HashMap<(i64, String), f64>,
+    per_luid: HashMap<i64, f32>,
+    has_baseline: bool,
+    primed_at: Option<Instant>,
+}
+
+impl PdhGpuEngineCollector {
+    fn open() -> Option<Self> {
+        let query = OwnedPdhQuery::open()?;
+        let counter = query.add_english_counter(PDH_GPU_ENGINE_UTIL_PATH)?;
+        let has_baseline = query.collect();
+        let primed_at = has_baseline.then(Instant::now);
+        Some(Self {
+            query,
+            counter,
+            array_buf: Vec::with_capacity(PDH_ARRAY_INIT_U64_LEN),
+            name_scratch: String::with_capacity(96),
+            totals: HashMap::with_capacity(32),
+            per_luid: HashMap::with_capacity(4),
+            has_baseline,
+            primed_at,
+        })
+    }
+
+    fn fill_usage(&mut self, adapters: &mut [GpuMetrics]) {
+        if !self.query.collect() {
+            return;
+        }
+        if !self.has_baseline {
+            self.has_baseline = true;
+            self.primed_at = Some(Instant::now());
+            return;
+        }
+        if !self
+            .primed_at
+            .is_some_and(|t| t.elapsed() >= PDH_MIN_PRIME_DELAY)
+        {
+            return;
+        }
+        let Some((item_count, used_bytes)) = self.query.get_formatted_array_with_flags(
+            self.counter,
+            PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
+            &mut self.array_buf,
+        ) else {
+            return;
+        };
+
+        let base = self.array_buf.as_ptr() as *const u8;
+        // SAFETY: `used_bytes <= array_buf.len() * size_of::<u64>()` and `item_count * size_of::<Item>() <= used_bytes`.
+        let buf_end = unsafe { base.add(used_bytes) };
+        let items = unsafe {
+            std::slice::from_raw_parts(base as *const PdhFmtCounterValueItemW, item_count)
+        };
+
+        self.totals.clear();
+        for item in items {
+            if !is_valid_pdh_status(item.fmt_value.c_status) {
+                continue;
+            }
+            let val = item.fmt_value.double_value;
+            if !val.is_finite() || val < 0.0 {
+                continue;
+            }
+            read_wide_cstr_bounded(item.sz_name, base, buf_end, &mut self.name_scratch);
+            let Some((luid, engtype)) = parse_gpu_engine_instance(&self.name_scratch) else {
+                continue;
+            };
+            *self.totals.entry((luid, engtype)).or_insert(0.0) += val;
+        }
+
+        self.per_luid.clear();
+        for (&(luid, _), &sum) in &self.totals {
+            let clamped = sum.clamp(0.0, 100.0) as f32;
+            self.per_luid
+                .entry(luid)
+                .and_modify(|prev| *prev = prev.max(clamped))
+                .or_insert(clamped);
+        }
+
+        for gpu in adapters.iter_mut() {
+            if gpu.is_virtual || gpu.usage_pct > 0.0 {
+                continue;
+            }
+            if let Some(luid) = gpu.luid {
+                if let Some(&usage) = self.per_luid.get(&luid) {
+                    gpu.usage_pct = usage;
+                }
+            }
+        }
+    }
+}
+
 struct NvapiDevice {
     handle: usize,
     name: String,
     thermal_sensors_mask: u32,
+    tach_supported: bool,
 }
 
 pub struct NvapiProvider {
@@ -937,6 +1100,7 @@ impl NvapiProvider {
                         handle,
                         name,
                         thermal_sensors_mask,
+                        tach_supported: true,
                     });
                 }
             }
@@ -962,48 +1126,66 @@ impl NvapiProvider {
         })
     }
 
-    /// Lightweight hotspot-only enrichment used on the NVML-first fast path.
+    /// Lightweight enrichment used on the NVML-first fast path.
     ///
-    /// Calls only `NvAPI_GPU_GetThermalSensors (0x65FE3AAD)` without touching DXGI/D3D11 or
+    /// Calls `NvAPI_GPU_GetThermalSensors (0x65FE3AAD)` for Hotspot temperature and optional
+    /// `NvAPI_GPU_GetTachReading (0x5F608315)` for desktop NVIDIA fan RPM (with one-shot
+    /// `tach_supported` fuse on `-104 NVAPI_NOT_SUPPORTED`) without touching DXGI/D3D11 or
     /// overwriting the primary `backend` label.
     pub fn enrich_hotspot_only(&mut self, adapters: &mut [GpuMetrics]) {
-        let Some(get_sensors) = self.get_thermal_sensors else {
+        if self.get_thermal_sensors.is_none() && self.get_tach.is_none() {
             return;
-        };
+        }
         let nvidia_count = adapters
             .iter()
             .filter(|g| g.vendor == GpuVendor::Nvidia)
             .count();
 
         for gpu in adapters.iter_mut() {
-            if gpu.vendor != GpuVendor::Nvidia || gpu.hotspot_temp_c.is_some() {
+            if gpu.vendor != GpuVendor::Nvidia {
                 continue;
             }
-            let Some(dev) = self.find_device(&gpu.name, nvidia_count) else {
+            let Some(dev_idx) = self.find_device_idx(&gpu.name, nvidia_count) else {
                 continue;
             };
-            if dev.thermal_sensors_mask == 0 || is_blackwell_gpu(&gpu.name) {
-                continue;
+            let handle = self.devices[dev_idx].handle;
+            let mask = self.devices[dev_idx].thermal_sensors_mask;
+
+            if gpu.hotspot_temp_c.is_none() && mask != 0 && !is_blackwell_gpu(&gpu.name) {
+                if let Some(get_sensors) = self.get_thermal_sensors {
+                    let mut sensors = NvGpuThermalSensorsV2::with_mask(mask);
+                    if unsafe { get_sensors(handle, &mut sensors) } == NVAPI_OK {
+                        if let Some(hotspot) = decode_nvapi_hotspot_c(&sensors, &gpu.name) {
+                            gpu.hotspot_temp_c = Some(hotspot);
+                        }
+                    }
+                }
             }
-            let mut sensors = NvGpuThermalSensorsV2::with_mask(dev.thermal_sensors_mask);
-            if unsafe { get_sensors(dev.handle, &mut sensors) } == NVAPI_OK {
-                if let Some(hotspot) = decode_nvapi_hotspot_c(&sensors, &gpu.name) {
-                    gpu.hotspot_temp_c = Some(hotspot);
+
+            if gpu.fan_rpm.is_none() && self.devices[dev_idx].tach_supported {
+                if let Some(get_tach) = self.get_tach {
+                    let mut rpm: u32 = 0;
+                    let rc = unsafe { get_tach(handle, &mut rpm) };
+                    if rc == NVAPI_OK && (1..20_000).contains(&rpm) {
+                        gpu.fan_rpm = Some(rpm);
+                    } else if is_nvapi_tach_unsupported(rc) {
+                        self.devices[dev_idx].tach_supported = false;
+                    }
                 }
             }
         }
     }
 
-    fn find_device(&self, adapter_name: &str, nvidia_count: usize) -> Option<&NvapiDevice> {
+    fn find_device_idx(&self, adapter_name: &str, nvidia_count: usize) -> Option<usize> {
         let target = adapter_name.to_ascii_lowercase();
-        if let Some(dev) = self.devices.iter().find(|d| {
+        if let Some(idx) = self.devices.iter().position(|d| {
             let dn = d.name.to_ascii_lowercase();
             !dn.is_empty() && (dn == target || dn.contains(&target) || target.contains(&dn))
         }) {
-            return Some(dev);
+            return Some(idx);
         }
         if self.devices.len() == 1 && nvidia_count == 1 {
-            return self.devices.first();
+            return Some(0);
         }
         None
     }
@@ -1062,15 +1244,17 @@ impl GpuProvider for NvapiProvider {
             if gpu.vendor != GpuVendor::Nvidia {
                 continue;
             }
-            let Some(dev) = self.find_device(&gpu.name, nvidia_count) else {
+            let Some(dev_idx) = self.find_device_idx(&gpu.name, nvidia_count) else {
                 continue;
             };
+            let handle = self.devices[dev_idx].handle;
+            let mask = self.devices[dev_idx].thermal_sensors_mask;
             let mut supplemented = false;
 
             if gpu.temp_c.is_none() {
                 if let Some(f) = self.get_thermal {
                     let mut settings = NvGpuThermalSettingsV2::default();
-                    if unsafe { f(dev.handle, NVAPI_THERMAL_TARGET_ALL as u32, &mut settings) }
+                    if unsafe { f(handle, NVAPI_THERMAL_TARGET_ALL as u32, &mut settings) }
                         == NVAPI_OK
                     {
                         for sensor in settings
@@ -1088,10 +1272,10 @@ impl GpuProvider for NvapiProvider {
                 }
             }
 
-            if gpu.hotspot_temp_c.is_none() && dev.thermal_sensors_mask != 0 && !is_blackwell_gpu(&gpu.name) {
+            if gpu.hotspot_temp_c.is_none() && mask != 0 && !is_blackwell_gpu(&gpu.name) {
                 if let Some(f) = self.get_thermal_sensors {
-                    let mut sensors = NvGpuThermalSensorsV2::with_mask(dev.thermal_sensors_mask);
-                    if unsafe { f(dev.handle, &mut sensors) } == NVAPI_OK {
+                    let mut sensors = NvGpuThermalSensorsV2::with_mask(mask);
+                    if unsafe { f(handle, &mut sensors) } == NVAPI_OK {
                         if let Some(hotspot) = decode_nvapi_hotspot_c(&sensors, &gpu.name) {
                             gpu.hotspot_temp_c = Some(hotspot);
                             supplemented = true;
@@ -1103,7 +1287,7 @@ impl GpuProvider for NvapiProvider {
             if gpu.clock_mhz.is_none() || gpu.mem_clock_mhz.is_none() {
                 if let Some(f) = self.get_clocks {
                     let mut clocks = NvGpuClockFrequenciesV2::default();
-                    if unsafe { f(dev.handle, &mut clocks) } == NVAPI_OK {
+                    if unsafe { f(handle, &mut clocks) } == NVAPI_OK {
                         if gpu.clock_mhz.is_none() {
                             let gfx = clocks.domain[NVAPI_CLOCK_DOMAIN_GRAPHICS];
                             if (gfx.flags & 1) != 0 && gfx.frequency_khz > 0 {
@@ -1128,13 +1312,15 @@ impl GpuProvider for NvapiProvider {
                 }
             }
 
-            if gpu.fan_rpm.is_none() {
+            if gpu.fan_rpm.is_none() && self.devices[dev_idx].tach_supported {
                 if let Some(f) = self.get_tach {
                     let mut rpm: u32 = 0;
-                    if unsafe { f(dev.handle, &mut rpm) } == NVAPI_OK && (1..20_000).contains(&rpm)
-                    {
+                    let rc = unsafe { f(handle, &mut rpm) };
+                    if rc == NVAPI_OK && (1..20_000).contains(&rpm) {
                         gpu.fan_rpm = Some(rpm);
                         supplemented = true;
+                    } else if is_nvapi_tach_unsupported(rc) {
+                        self.devices[dev_idx].tach_supported = false;
                     }
                 }
             }
@@ -1199,17 +1385,23 @@ where
 
 /// NVML-first GPU collector avoiding `CreateDXGIFactory1` and full D3D driver stacks.
 ///
-/// On NVIDIA GPUs, optionally loads lightweight `nvapi64.dll` strictly to call
-/// `NvAPI_GPU_GetThermalSensors (0x65FE3AAD)` for Hotspot temperature when
+/// Both `nvml.dll` and `nvapi64.dll` are lazily loaded on the first active `sample()` call (not
+/// inside `new()` / `new_with_sensor_config()`), saving ~25 MB on cold minimized launches.
+/// On NVIDIA GPUs, optionally loads lightweight `nvapi64.dll` strictly for Hotspot temperature
+/// and optional desktop fan tach reading (with `-104` one-shot fuse) when
 /// `SensorConfig::effective_gpu_ext_sensors_enabled()` is `true`. Only falls back to
-/// `CreateDXGIFactory1` when NVML is unavailable or yields zero usable physical GPUs.
+/// `CreateDXGIFactory1` + non-admin PDH `\GPU Engine(*)\Utilization Percentage` when NVML is
+/// unavailable or yields zero usable physical GPUs.
 pub struct GpuCollector {
     game_detection: GameDetectionConfig,
-    _idle_sleep_enabled: bool,
+    idle_sleep_enabled: bool,
     sensor_config: SensorConfig,
+    nvml_load_attempted: bool,
     nvml: Option<NvmlProvider>,
     nvapi_load_attempted: bool,
     nvapi: Option<NvapiProvider>,
+    pdh_gpu_load_attempted: bool,
+    pdh_gpu: Option<PdhGpuEngineCollector>,
     last_debug_log: Option<Instant>,
 }
 
@@ -1223,14 +1415,16 @@ impl GpuCollector {
         idle_sleep_enabled: bool,
         sensor_config: SensorConfig,
     ) -> Self {
-        let nvml = NvmlProvider::try_load();
         Self {
             game_detection,
-            _idle_sleep_enabled: idle_sleep_enabled,
+            idle_sleep_enabled,
             sensor_config,
-            nvml,
+            nvml_load_attempted: false,
+            nvml: None,
             nvapi_load_attempted: false,
             nvapi: None,
+            pdh_gpu_load_attempted: false,
+            pdh_gpu: None,
             last_debug_log: None,
         }
     }
@@ -1288,6 +1482,11 @@ impl GpuCollector {
         let prefer_instant_power = self.sensor_config.prefer_instant_gpu_power;
         let ext_sensors_enabled = self.sensor_config.effective_gpu_ext_sensors_enabled();
 
+        if !self.nvml_load_attempted {
+            self.nvml_load_attempted = true;
+            self.nvml = NvmlProvider::try_load();
+        }
+
         if !ext_sensors_enabled && self.nvapi.take().is_some() {
             self.nvapi_load_attempted = false;
         }
@@ -1302,6 +1501,8 @@ impl GpuCollector {
         let nvml = &mut self.nvml;
         let nvapi_load_attempted = &mut self.nvapi_load_attempted;
         let nvapi = &mut self.nvapi;
+        let pdh_gpu_load_attempted = &mut self.pdh_gpu_load_attempted;
+        let pdh_gpu = &mut self.pdh_gpu;
 
         let mut used_nvml_fast_path = true;
         let mut gpus = select_nvml_first(nvml_direct, game_detection, || {
@@ -1324,6 +1525,19 @@ impl GpuCollector {
                 }
                 if let Some(p) = nvapi.as_mut() {
                     p.enrich(&mut real);
+                }
+            }
+
+            if real
+                .iter()
+                .any(|g| !g.is_virtual && g.usage_pct == 0.0 && g.luid.is_some())
+            {
+                if !*pdh_gpu_load_attempted {
+                    *pdh_gpu_load_attempted = true;
+                    *pdh_gpu = PdhGpuEngineCollector::open();
+                }
+                if let Some(pdh) = pdh_gpu.as_mut() {
+                    pdh.fill_usage(&mut real);
                 }
             }
             real
@@ -1374,7 +1588,13 @@ impl MetricSource for GpuCollector {
     fn min_interval(&self, mode: PowerMode) -> Option<Duration> {
         match mode {
             PowerMode::DesktopVisible | PowerMode::InGameOverlay => Some(Duration::ZERO),
-            PowerMode::TrayIdle => Some(Duration::from_secs(5)),
+            PowerMode::TrayIdle => {
+                if self.idle_sleep_enabled {
+                    None
+                } else {
+                    Some(Duration::from_secs(5))
+                }
+            }
         }
     }
 
@@ -1384,6 +1604,25 @@ impl MetricSource for GpuCollector {
 
     fn update_sensor_config(&mut self, cfg: &SensorConfig) {
         self.apply_sensor_config(cfg);
+    }
+
+    fn update_intervals(&mut self, _slow_interval: Duration, idle_sleep_enabled: bool) {
+        self.idle_sleep_enabled = idle_sleep_enabled;
+    }
+
+    /// Release `nvapi64.dll` (~6.15 MB) and any PDH `\GPU Engine(*)` query handle for deep idle.
+    ///
+    /// `nvml.dll` is intentionally retained once loaded because repeated `nvmlShutdown` +
+    /// `FreeLibrary` cycles can leak internal driver handles or stall/crash on certain NVIDIA
+    /// driver builds; cold minimized launches avoid mapping `nvml.dll` via lazy initialization.
+    fn release_idle_resources(&mut self) {
+        let released_nvapi = self.nvapi.take().is_some();
+        self.nvapi_load_attempted = false;
+        let released_pdh = self.pdh_gpu.take().is_some();
+        self.pdh_gpu_load_attempted = false;
+        if (released_nvapi || released_pdh) && self.sensor_config.debug_mode {
+            tracing::debug!(released_nvapi, released_pdh, "released GPU idle resources");
+        }
     }
 }
 
@@ -1636,16 +1875,62 @@ mod tests {
     }
 
     #[test]
-    fn tray_idle_gpu_still_samples_at_5s() {
+    fn tray_idle_gpu_respects_idle_sleep_flag() {
         let sleeping = GpuCollector::new(GameDetectionConfig::default(), true);
-        assert_eq!(
-            sleeping.min_interval(PowerMode::TrayIdle),
-            Some(Duration::from_secs(5))
+        assert_eq!(sleeping.min_interval(PowerMode::TrayIdle), None);
+        assert!(
+            sleeping.loaded_providers().is_empty(),
+            "GpuCollector::new must lazily defer loading nvml.dll/nvapi64.dll"
         );
         let active = GpuCollector::new(GameDetectionConfig::default(), false);
         assert_eq!(
             active.min_interval(PowerMode::TrayIdle),
             Some(Duration::from_secs(5))
         );
+        assert!(active.loaded_providers().is_empty());
+    }
+
+    #[test]
+    fn gpu_engine_instance_parser_and_aggregation() {
+        let standard =
+            r"pid_10536_luid_0x00000000_0x00013166_phys_0_eng_0_engtype_3d";
+        let (luid, eng) = parse_gpu_engine_instance(standard).expect("standard 3d");
+        assert_eq!(luid, 0x0001_3166);
+        assert_eq!(eng, "3d");
+
+        // Underscore inside engtype (`security_1`) must not be truncated.
+        let sec =
+            r"pid_10536_luid_0x00000000_0x00013166_phys_0_eng_13_engtype_security_1";
+        let (luid2, eng2) = parse_gpu_engine_instance(sec).expect("security_1 edge");
+        assert_eq!(luid2, 0x0001_3166);
+        assert_eq!(eng2, "security_1");
+
+        // HighPart preserved.
+        let high = "pid_4_luid_0x00000002_0x0000abcd_phys_0_eng_1_engtype_Video_Decode";
+        let (luid3, eng3) = parse_gpu_engine_instance(high).expect("high luid");
+        assert_eq!(luid3, (2i64 << 32) | 0xabcd);
+        assert_eq!(eng3, "video_decode");
+
+        assert_eq!(parse_gpu_engine_instance("invalid"), None);
+        assert_eq!(parse_gpu_engine_instance("pid_4_engtype_3d"), None);
+        assert_eq!(
+            parse_gpu_engine_instance("pid_4_luid_0x0_0x1_engtype_"),
+            None
+        );
+
+        let samples = [
+            (0x100, "3d", 12.5),
+            (0x100, "3D", 7.5),
+            (0x100, "copy", 5.0),
+            (0x100, "security_1", 2.0),
+            (0x200, "videodecode", 145.0), // clamped to 100.0
+            (0x200, "3d", f64::NAN),
+        ];
+        let agg = aggregate_gpu_engine_utilization(&samples);
+        assert_eq!(agg.get(&0x100).copied(), Some(20.0));
+        assert_eq!(agg.get(&0x200).copied(), Some(100.0));
+
+        assert!(is_nvapi_tach_unsupported(-104));
+        assert!(!is_nvapi_tach_unsupported(0));
     }
 }

@@ -19,12 +19,13 @@ pub use hotkey::{parse_hotkey, HotKeyParseError, HotKeySpec};
 pub use layout::{
     build_scene, build_scene_scaled, build_scene_with_measurer, clamp_font_size_delta,
     clamp_frame_time_ms, clamp_scale, compute_offsets_from_origin, compute_overlay_origin,
-    font_role_base_px, font_role_px, fps_color, keep_snapped_rect, resolve_text_edge,
-    select_primary_gpu, snap_rect_to_bounds, temp_color, touching_edges, ApproxMeasurer,
-    CoreBarItem, DrawBar, DrawBarGrid, DrawDivider, DrawGraph, DrawLabel, Edges, FontRole,
-    OverlayScene, RectF, RectI, RgbaColor, TextAlign, TextMeasurer, EDGE_SNAP_DISTANCE_PX,
-    FRAME_TIME_GRAPH_CAP_MS, MAX_FONT_SIZE_DELTA, MAX_OVERLAY_OFFSET, MAX_OVERLAY_SCALE,
-    MIN_FONT_PX, MIN_FONT_SIZE_DELTA, MIN_OVERLAY_OFFSET, MIN_OVERLAY_SCALE,
+    effective_font_size_delta, font_role_base_px, font_role_px, fps_color, keep_snapped_rect,
+    resolve_text_edge, select_primary_gpu, snap_rect_to_bounds, temp_color, touching_edges,
+    AlertGlow, AlertUnderline, ApproxMeasurer, CoreBarItem, DrawBar, DrawBarGrid, DrawDivider,
+    DrawGraph, DrawLabel, DrawPill, Edges, FontRole, OverlayScene, RectF, RectI, RgbaColor,
+    TextAlign, TextMeasurer, EDGE_SNAP_DISTANCE_PX, FRAME_TIME_GRAPH_CAP_MS, MAX_FONT_SIZE_DELTA,
+    MAX_OVERLAY_OFFSET, MAX_OVERLAY_SCALE, MIN_FONT_PX, MIN_FONT_SIZE_DELTA, MIN_OVERLAY_OFFSET,
+    MIN_OVERLAY_SCALE,
 };
 pub use png_export::{encode_rgba_png, write_rgba_png};
 pub use renderer::{

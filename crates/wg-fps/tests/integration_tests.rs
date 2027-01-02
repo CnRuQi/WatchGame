@@ -10,35 +10,39 @@ use wg_core::window_rules::{
     is_shell_or_desktop_class, presenting_process_from_children, UWP_CORE_CLASS, UWP_FRAME_CLASS,
 };
 use wg_fps::{
-    classify_etw_event, compute_lows_from_intervals, current_qpc_ns, decode_event_userdata,
-    find_child_pids, is_likely_game_jvm, is_window_on_virtual_display, qpc_to_ns, quantile_r8,
+    classify_etw_event, compute_frametime_histogram, compute_lows_from_intervals, current_qpc_ns,
+    decode_event_userdata, effective_etw_session_name, find_child_pids,
+    has_strong_3d_evidence_with_window, is_likely_game_jvm, is_maximized_captioned_style,
+    is_maximized_captioned_window, is_window_on_virtual_display, qpc_to_ns, quantile_r8,
     query_process_window_title, query_qpc_frequency, query_window_title, scan_for_game,
-    should_allow_auto_session, stop_orphan_etw_session, window_monitor_coverage,
+    should_allow_auto_session, stop_orphan_etw_session, window_monitor_coverage, BenchmarkCapture,
     DecodedEventUserData, EtwEventKind, EtwFpsEngine, EventIdFilter, FpsTracker,
     HeuristicAutoDetectState, HeuristicCandidate, PresentPairingState, SessionEvent,
     SessionManager, SessionStatsAccumulator, TracePropertiesBuffer, API_DEDUP_WINDOW_NS,
-    D3D9_PROVIDER_GUID, D3DPRESENT_DONOTFLIP, D3DPRESENT_FORCEIMMEDIATE, DEFAULT_ETW_PROVIDERS,
-    DWM_CORE_PROVIDER_GUID, DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT_DO_NOT_SEQUENCE,
-    DXGI_PRESENT_TEST, DXGI_PROVIDER_GUID, DXGI_STATUS_MODE_CHANGE_IN_PROGRESS,
-    DXGI_STATUS_NO_DESKTOP_ACCESS, DXGI_STATUS_OCCLUDED, DXGKRNL_BLIT_FALLBACK_CHAIN_BIT,
-    DXGKRNL_FALLBACK_CHAIN_BIT, DXGKRNL_PROVIDER_GUID, D3DKMT_PRESENT_FLIP,
-    D3DKMT_PRESENT_FLIP_DO_NOT_FLIP, D3DKMT_PRESENT_PRESENT_HISTORY_TOKEN_ONLY, ETW_FLUSH_TIMER_MS,
-    ETW_LOG_FILE_MODE, ETW_MAX_BUFFERS, ETW_MIN_BUFFERS, ETW_PROCESS_TRACE_MODE,
-    EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_ID_D3D9_PRESENT_START,
-    EVENT_ID_D3D9_PRESENT_STOP, EVENT_ID_DWM_DXGI_PRESENT_SUCCEEDED,
+    BENCHMARK_SAMPLE_CAP, D3D9_PROVIDER_GUID, D3DPRESENT_DONOTFLIP, D3DPRESENT_FORCEIMMEDIATE,
+    DEFAULT_ETW_PROVIDERS, DWM_CORE_PROVIDER_GUID, DXGI_PRESENT_ALLOW_TEARING,
+    DXGI_PRESENT_DO_NOT_SEQUENCE, DXGI_PRESENT_TEST, DXGI_PROVIDER_GUID,
+    DXGI_STATUS_MODE_CHANGE_IN_PROGRESS, DXGI_STATUS_NO_DESKTOP_ACCESS, DXGI_STATUS_OCCLUDED,
+    DXGKRNL_BLIT_FALLBACK_CHAIN_BIT, DXGKRNL_FALLBACK_CHAIN_BIT, DXGKRNL_PROVIDER_GUID,
+    D3DKMT_PRESENT_FLIP, D3DKMT_PRESENT_FLIP_DO_NOT_FLIP,
+    D3DKMT_PRESENT_PRESENT_HISTORY_TOKEN_ONLY, ETW_FLUSH_TIMER_MS, ETW_IDLE_FLUSH_TIMER_MS,
+    ETW_LOG_FILE_MODE, ETW_MAX_BUFFERS, ETW_MIN_BUFFERS, ETW_PROCESS_TRACE_MODE, ETW_SESSION_NAME,
+    EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_HEADER_FLAG_64_BIT_HEADER,
+    EVENT_ID_D3D9_PRESENT_START, EVENT_ID_D3D9_PRESENT_STOP, EVENT_ID_DWM_DXGI_PRESENT_SUCCEEDED,
     EVENT_ID_DWM_OVERLAY_PRESENT_START, EVENT_ID_DWM_PRESENT, EVENT_ID_DWM_SCHEDULE_PRESENT_START,
     EVENT_ID_DXGI_PRESENT_MPO_START, EVENT_ID_DXGI_PRESENT_MPO_STOP, EVENT_ID_DXGI_PRESENT_START,
     EVENT_ID_DXGI_PRESENT_STOP, EVENT_ID_DXGKRNL_BLIT, EVENT_ID_DXGKRNL_FLIP,
     EVENT_ID_DXGKRNL_INDEPENDENT_FLIP, EVENT_ID_DXGKRNL_MMIO_FLIP, EVENT_ID_DXGKRNL_PRESENT,
     EVENT_ID_WIN32K_TOKEN_STATE_CHANGED, EVENT_ID_WIN32K_TOKEN_SURFACE,
-    EVENT_TRACE_USE_MS_FLUSH_TIMER, FRAME_QUEUE_CAP, HEURISTIC_IDLE_TIMEOUT,
-    JVM_GAME_MIN_PRESENT_FRAMES, KW_DXGKRNL_PRESENT, MAX_EVENT_IDS,
-    PROCESS_TRACE_MODE_RAW_TIMESTAMP, STALE_STREAM_TIMEOUT_NS, S_PRESENT_OCCLUDED,
-    WIN32K_PROVIDER_GUID,
+    EVENT_TRACE_USE_MS_FLUSH_TIMER, FRAME_QUEUE_CAP, HEURISTIC_COVERAGE_THRESHOLD,
+    HEURISTIC_IDLE_TIMEOUT, HEURISTIC_MIN_FPS, HEURISTIC_MIN_SAMPLES, JVM_GAME_MIN_PRESENT_FRAMES,
+    KW_DXGKRNL_PRESENT, MAX_EVENT_IDS, PROCESS_TRACE_MODE_RAW_TIMESTAMP, STALE_STREAM_TIMEOUT_NS,
+    S_PRESENT_OCCLUDED, WIN32K_PROVIDER_GUID, WS_CAPTION_MASK,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Diagnostics::Etw::{
-    EVENT_FILTER_EVENT_ID, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+    EVENT_FILTER_EVENT_ID, EVENT_TRACE_REAL_TIME_MODE, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_REAL_TIME,
 };
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 
@@ -817,10 +821,11 @@ fn uwp_foreground_unwrap_and_heuristic_debounce() {
         exe_name: "CustomIndieGame.exe".to_string(),
         exe_path: Some(r"D:\Games\CustomIndieGame\CustomIndieGame.exe".to_string()),
         fps: 60.0,
-        sample_count: 30,
+        sample_count: 50,
         present_mode: PresentMode::HardwareIndependentFlip,
         allows_tearing: false,
         monitor_coverage: 1.0,
+        is_maximized_captioned: false,
     };
 
     // Debounce: 2.5s must NOT trigger, 3.0s MUST trigger.
@@ -851,6 +856,7 @@ fn uwp_foreground_unwrap_and_heuristic_debounce() {
             present_mode: PresentMode::HardwareIndependentFlip,
             allows_tearing: true,
             monitor_coverage: 1.0,
+            is_maximized_captioned: false,
         };
         assert_eq!(s.evaluate_candidate(Some(&bad), self_pid, &cfg, t0), None);
         assert_eq!(
@@ -1799,4 +1805,270 @@ fn opengl_dxgkrnl_184_and_166_decode_and_fps_no_double_count() {
             DXGKRNL_FALLBACK_CHAIN_BIT | DXGKRNL_BLIT_FALLBACK_CHAIN_BIT | hwnd
         );
     }
+}
+
+// =========================================================================
+// WatchGame v2.1 Stage 3: Tightened heuristic 3D detection
+// =========================================================================
+#[test]
+fn heuristic_tightened_thresholds_and_maximized_caption_exclusion() {
+    assert_eq!(HEURISTIC_MIN_FPS, 20.0);
+    assert_eq!(HEURISTIC_MIN_SAMPLES, 45);
+    assert_eq!(HEURISTIC_COVERAGE_THRESHOLD, 0.97);
+    assert_eq!(WS_CAPTION_MASK, 0x00C0_0000);
+
+    // Style predicate: must have BOTH WS_CAPTION bits (WS_BORDER | WS_DLGFRAME) AND be zoomed.
+    assert!(is_maximized_captioned_style(0x15C7_0000, true));
+    assert!(!is_maximized_captioned_style(0x15C7_0000, false));
+    assert!(!is_maximized_captioned_style(0x0080_0000, true)); // WS_BORDER only
+    assert!(!is_maximized_captioned_style(0x0040_0000, true)); // WS_DLGFRAME only
+    assert!(!is_maximized_captioned_style(0x9000_0000, true)); // Borderless popup
+    assert!(!is_maximized_captioned_window(HWND::default()));
+
+    let cfg = GameDetectionConfig {
+        auto_detect_foreground_3d: true,
+        heuristic_enter_debounce_ms: 1000,
+        ..GameDetectionConfig::default()
+    };
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(1200);
+    let self_pid = 9999;
+
+    // 1. Maximized captioned desktop window must NOT trigger even at 100% coverage & MPO flip.
+    let mut s_max = HeuristicAutoDetectState::new();
+    let desktop_max = HeuristicCandidate {
+        pid: 2100,
+        exe_name: "CustomDesktopApp.exe".to_string(),
+        exe_path: Some(r"C:\Apps\CustomDesktopApp\CustomDesktopApp.exe".to_string()),
+        fps: 60.0,
+        sample_count: 80,
+        present_mode: PresentMode::HardwareIndependentFlip,
+        allows_tearing: true,
+        monitor_coverage: 1.0,
+        is_maximized_captioned: true,
+    };
+    assert_eq!(s_max.evaluate_candidate(Some(&desktop_max), self_pid, &cfg, t0), None);
+    assert_eq!(s_max.evaluate_candidate(Some(&desktop_max), self_pid, &cfg, t1), None);
+    assert!(!has_strong_3d_evidence_with_window(
+        PresentMode::HardwareIndependentFlip,
+        true,
+        desktop_max.exe_path.as_deref(),
+        1.0,
+        true,
+        &cfg,
+    ));
+
+    // Game library path remains allowed even if flagged maximized+captioned.
+    assert!(has_strong_3d_evidence_with_window(
+        PresentMode::ComposedFlip,
+        false,
+        Some(r"D:\SteamLibrary\steamapps\common\SomeTitle\game.exe"),
+        0.5,
+        true,
+        &cfg,
+    ));
+
+    // 2. Coverage 0.95 does NOT trigger; borderless coverage 0.98 (no WS_CAPTION) DOES trigger.
+    let mut s_cov_low = HeuristicAutoDetectState::new();
+    let cov_95 = HeuristicCandidate {
+        pid: 2101,
+        exe_name: "BorderlessApp.exe".to_string(),
+        exe_path: Some(r"D:\Other\BorderlessApp.exe".to_string()),
+        fps: 60.0,
+        sample_count: 60,
+        present_mode: PresentMode::ComposedFlip,
+        allows_tearing: false,
+        monitor_coverage: 0.95,
+        is_maximized_captioned: false,
+    };
+    assert_eq!(s_cov_low.evaluate_candidate(Some(&cov_95), self_pid, &cfg, t0), None);
+    assert_eq!(s_cov_low.evaluate_candidate(Some(&cov_95), self_pid, &cfg, t1), None);
+
+    let mut s_cov_ok = HeuristicAutoDetectState::new();
+    let cov_98 = HeuristicCandidate {
+        monitor_coverage: 0.98,
+        ..cov_95.clone()
+    };
+    assert_eq!(s_cov_ok.evaluate_candidate(Some(&cov_98), self_pid, &cfg, t0), None);
+    assert_eq!(s_cov_ok.evaluate_candidate(Some(&cov_98), self_pid, &cfg, t1), Some(2101));
+
+    // 3. 15 FPS / 50 frames does NOT trigger; 25 FPS / 44 frames does NOT trigger; 25 FPS / 50 frames triggers.
+    let mut s_low_fps = HeuristicAutoDetectState::new();
+    let fps_15 = HeuristicCandidate {
+        pid: 2102,
+        fps: 15.0,
+        sample_count: 50,
+        present_mode: PresentMode::HardwareIndependentFlip,
+        ..cov_98.clone()
+    };
+    assert_eq!(s_low_fps.evaluate_candidate(Some(&fps_15), self_pid, &cfg, t0), None);
+    assert_eq!(s_low_fps.evaluate_candidate(Some(&fps_15), self_pid, &cfg, t1), None);
+
+    let mut s_low_samples = HeuristicAutoDetectState::new();
+    let samples_44 = HeuristicCandidate {
+        pid: 2103,
+        fps: 25.0,
+        sample_count: 44,
+        present_mode: PresentMode::HardwareIndependentFlip,
+        ..cov_98.clone()
+    };
+    assert_eq!(s_low_samples.evaluate_candidate(Some(&samples_44), self_pid, &cfg, t0), None);
+    assert_eq!(s_low_samples.evaluate_candidate(Some(&samples_44), self_pid, &cfg, t1), None);
+
+    let mut s_ok = HeuristicAutoDetectState::new();
+    let fps_25_50 = HeuristicCandidate {
+        pid: 2104,
+        fps: 25.0,
+        sample_count: 50,
+        present_mode: PresentMode::HardwareIndependentFlip,
+        ..cov_98
+    };
+    assert_eq!(s_ok.evaluate_candidate(Some(&fps_25_50), self_pid, &cfg, t0), None);
+    assert_eq!(s_ok.evaluate_candidate(Some(&fps_25_50), self_pid, &cfg, t1), Some(2104));
+}
+
+// =========================================================================
+// WatchGame v2.1 Stage 3: BenchmarkCapture state machine & 4-bin histogram
+// =========================================================================
+#[test]
+fn benchmark_capture_metrics_histogram_and_expiry() {
+    let t0 = Instant::now();
+
+    // Standalone histogram boundary & invalid-sample filtering.
+    let hist = compute_frametime_histogram(&[
+        5.0,
+        8.29,
+        8.3,
+        12.0,
+        1000.0 / 60.0,
+        16.7,
+        1000.0 / 30.0,
+        33.34,
+        33.35,
+        100.0,
+        0.0,
+        -4.0,
+        f32::NAN,
+        f32::INFINITY,
+    ]);
+    assert_eq!(hist.under_8_3_ms, 2);
+    assert_eq!(hist.ms_8_3_to_16_7, 3);
+    assert_eq!(hist.ms_16_7_to_33_3, 3);
+    assert_eq!(hist.over_33_3_ms, 2);
+    assert_eq!(hist.total(), 10);
+
+    // 60 FPS workload + 8 mild frames (25ms) + 2 stutter spikes (50ms) = 100 valid frames.
+    let mut cap = BenchmarkCapture::start("CyberTest.exe", Some(10), t0);
+    assert!(cap.is_active());
+    assert!(!cap.is_expired(t0 + Duration::from_secs(9)));
+    assert!(cap.is_expired(t0 + Duration::from_secs(10)));
+
+    let mut samples = vec![1000.0 / 60.0; 90];
+    samples.extend(std::iter::repeat_n(25.0, 8));
+    samples.extend(std::iter::repeat_n(50.0, 2));
+    samples.extend([0.0, -1.0, f32::NAN, f32::INFINITY]);
+    cap.push_frame_times_ms(&samples);
+
+    let mid = cap.status(t0 + Duration::from_secs(4));
+    assert!(mid.active);
+    assert_eq!(mid.target_exe.as_deref(), Some("CyberTest.exe"));
+    assert_approx(mid.elapsed_secs, 4.0, 0.01, "benchmark elapsed");
+    assert_approx(mid.remaining_secs.unwrap_or(-1.0), 6.0, 0.01, "benchmark remaining");
+    assert_eq!(mid.frame_count, 100);
+    assert!(mid.last_result.is_none());
+
+    let res = cap.finish(t0 + Duration::from_secs(10));
+    assert_eq!(res.exe_name, "CyberTest.exe");
+    assert_eq!(res.sample_count, 100);
+    assert_approx(res.duration_secs, 10.0, 0.01, "benchmark duration");
+    assert_approx(res.avg_fps, 55.5556, 0.05, "benchmark avg fps");
+    assert_approx(res.fps_1_low, 20.0, 0.05, "benchmark 1% low");
+    assert_approx(res.fps_01_low, 20.0, 0.05, "benchmark 0.1% low");
+    assert_approx(res.p95_ft_ms, 25.0, 0.05, "benchmark p95");
+    assert_approx(res.p99_ft_ms, 50.0, 0.05, "benchmark p99");
+    assert_approx(res.stutter_pct, 2.0, 0.01, "benchmark stutter_pct");
+    assert_eq!(res.histogram.under_8_3_ms, 0);
+    assert_eq!(res.histogram.ms_8_3_to_16_7, 90);
+    assert_eq!(res.histogram.ms_16_7_to_33_3, 8);
+    assert_eq!(res.histogram.over_33_3_ms, 2);
+
+    // Post-finish calls are idempotent and ignore further frames.
+    cap.push_frame_times_ms(&[5.0, 5.0]);
+    let after = cap.status(t0 + Duration::from_secs(12));
+    assert!(!after.active);
+    assert_eq!(after.target_exe, None);
+    assert_eq!(after.remaining_secs, None);
+    assert_eq!(after.frame_count, 100);
+    assert_eq!(after.last_result.as_ref(), Some(&res));
+    assert_eq!(cap.finish(t0 + Duration::from_secs(15)), res);
+
+    // Manual stop modes: None and Some(0) never expire; 120 FPS avg check.
+    for dur in [None, Some(0)] {
+        let mut manual = BenchmarkCapture::start("ManualGame.exe", dur, t0);
+        assert!(!manual.is_expired(t0 + Duration::from_secs(3600)));
+        assert_eq!(manual.status(t0).remaining_secs, None);
+        manual.push_frame_times_ms(&vec![1000.0 / 120.0; 120]);
+        let r = manual.finish(t0 + Duration::from_secs(1));
+        assert_approx(r.avg_fps, 120.0, 0.05, "120fps benchmark avg");
+        assert_approx(r.stutter_pct, 0.0, 0.001, "120fps no stutter");
+    }
+
+    // Memory bound: cap at BENCHMARK_SAMPLE_CAP (200_000).
+    let mut bounded = BenchmarkCapture::start("CapGame.exe", None, t0);
+    let chunk = vec![8.0f32; 50_000];
+    for _ in 0..5 {
+        bounded.push_frame_times_ms(&chunk);
+    }
+    assert_eq!(bounded.status(t0).frame_count, BENCHMARK_SAMPLE_CAP as u64);
+}
+
+// =========================================================================
+// WatchGame v2.1 Stage 3: ETW FlushTimer update properties & idle safety
+// =========================================================================
+#[test]
+fn etw_flush_timer_update_props_and_idle_mode_safety() {
+    let mut props = TracePropertiesBuffer::new("WatchGame_UnitTest_FlushUpdate");
+    props.prepare_flush_timer_update(true);
+    let (mode_idle, flush_idle, _min_idle, max_idle) = props.configured_params();
+    assert_ne!(mode_idle & EVENT_TRACE_REAL_TIME_MODE, 0);
+    assert_ne!(mode_idle & EVENT_TRACE_USE_MS_FLUSH_TIMER, 0);
+    assert_eq!(flush_idle, ETW_IDLE_FLUSH_TIMER_MS);
+    assert_eq!(flush_idle, 500);
+    assert_eq!(max_idle, 0);
+    assert_eq!(props.log_file_name_offset(), 0);
+
+    props.prepare_flush_timer_update(false);
+    let (mode_active, flush_active, _min_active, max_active) = props.configured_params();
+    assert_ne!(mode_active & EVENT_TRACE_REAL_TIME_MODE, 0);
+    assert_ne!(mode_active & EVENT_TRACE_USE_MS_FLUSH_TIMER, 0);
+    assert_eq!(flush_active, ETW_FLUSH_TIMER_MS);
+    assert_eq!(flush_active, 10);
+    assert_eq!(max_active, 0);
+    assert_eq!(props.log_file_name_offset(), 0);
+
+    // Preserve namespace suffix contract without touching global env vars.
+    assert!(effective_etw_session_name().starts_with(ETW_SESSION_NAME));
+
+    let tracker = std::sync::Arc::new(std::sync::Mutex::new(FpsTracker::new()));
+    let mut engine = EtwFpsEngine::start(tracker);
+    let status = engine.wait_until_initialized(Duration::from_secs(2));
+    if status == EtwStatus::Active {
+        assert!(engine.set_idle_mode(true));
+        assert!(engine.is_idle_mode());
+        // Idempotent repeat call.
+        assert!(engine.set_idle_mode(true));
+        assert!(engine.set_idle_mode(false));
+        assert!(!engine.is_idle_mode());
+    } else {
+        // Non-admin or unavailable: must safely return false with no status degradation.
+        assert!(!engine.set_idle_mode(true));
+        assert!(!engine.set_idle_mode(true));
+        assert!(!engine.set_idle_mode(false));
+        assert!(!engine.is_idle_mode());
+        assert_eq!(engine.status(), status);
+    }
+    engine.stop();
+    // Stopped engine must always return false safely.
+    assert!(!engine.set_idle_mode(true));
+    assert!(!engine.set_idle_mode(false));
 }

@@ -379,6 +379,18 @@ impl StorageDb {
         self.flush_batch(&[], &[], Some(end))
     }
 
+    /// Mark or clear the benchmark flag on an existing session row.
+    pub fn mark_session_benchmark(&mut self, session_id: i64, is_benchmark: bool) -> Result<()> {
+        let updated = self.conn.execute(
+            "UPDATE sessions SET is_benchmark = ?1 WHERE id = ?2",
+            params![if is_benchmark { 1_i64 } else { 0_i64 }, session_id],
+        )?;
+        if updated == 0 {
+            return Err(StorageError::SessionNotFound(session_id));
+        }
+        Ok(())
+    }
+
     fn map_session_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         let id: i64 = row.get(0)?;
         let exe_name: String = row.get(1)?;
@@ -404,6 +416,7 @@ impl StorageDb {
         let agg_max_gpu_temp: Option<f64> = row.get(20)?;
         let agg_max_ram: Option<f64> = row.get(21)?;
         let agg_max_vram: Option<f64> = row.get(22)?;
+        let is_benchmark_raw: i64 = row.get(23)?;
 
         let duration_secs = gametime_s
             .or_else(|| end_time_unix.map(|e| e.saturating_sub(start_time_unix)))
@@ -433,6 +446,7 @@ impl StorageDb {
             render_api: dx_version.parse::<RenderApi>().unwrap_or(RenderApi::Unknown),
             sample_count: sample_count.max(0) as u64,
             is_mock: is_mock_raw != 0,
+            is_benchmark: is_benchmark_raw != 0,
         })
     }
 
@@ -449,7 +463,8 @@ SELECT
     (SELECT AVG(gpu_load) FROM samples WHERE session_id = s.id),
     (SELECT MAX(gpu_temp) FROM samples WHERE session_id = s.id),
     (SELECT MAX(ram_used_mb) FROM samples WHERE session_id = s.id),
-    (SELECT MAX(vram_used_mb) FROM samples WHERE session_id = s.id)
+    (SELECT MAX(vram_used_mb) FROM samples WHERE session_id = s.id),
+    s.is_benchmark
 FROM sessions s";
 
     /// Return recent sessions ordered by `start_time DESC, id DESC`, each enriched with `sample_count`.
@@ -682,6 +697,9 @@ FROM sessions s";
         format: ExportFormat,
         output_path: &Path,
     ) -> Result<usize> {
+        // Validate destination first so an invalid/dangerous path is rejected even if session_id
+        // does not exist and regardless of caller path (IPC or direct).
+        crate::export::validate_export_output_path(format, output_path)?;
         let detail = self
             .get_session_detail(session_id)?
             .ok_or(StorageError::SessionNotFound(session_id))?;

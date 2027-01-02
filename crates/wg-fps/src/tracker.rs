@@ -1,6 +1,11 @@
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
-use wg_core::model::{FpsMetrics, PresentMode, RenderApi, FRAME_TIME_HISTORY_CAP};
+use chrono::Utc;
+use wg_core::model::{
+    BenchmarkResult, BenchmarkStatus, FpsMetrics, FrameTimeHistogram, PresentMode, RenderApi,
+    FRAME_TIME_HISTORY_CAP,
+};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 /// High-bit tag applied to synthetic `DxgKrnl` fallback swapchain keys so they never collide with
@@ -1498,4 +1503,176 @@ fn slowest_decile_mean_fps(samples: &[f32]) -> f32 {
     let k = ((sorted.len() as f64) * 0.1).ceil().max(1.0) as usize;
     let sum: f64 = sorted[..k].iter().map(|&v| v as f64).sum();
     (sum / k as f64) as f32
+}
+
+/// Upper bound on raw frame-time samples retained inside a single [`BenchmarkCapture`] run.
+pub const BENCHMARK_SAMPLE_CAP: usize = 200_000;
+
+/// Frame duration threshold (ms) above which a frame counts as a stutter (`> 33.34ms`, `< 30 FPS`).
+pub const BENCHMARK_STUTTER_THRESHOLD_MS: f32 = 33.34;
+
+const HIST_BUCKET_UNDER_8_3_MS: f32 = 8.3;
+const HIST_BUCKET_UNDER_16_7_MS: f32 = 16.7;
+
+/// Bucket valid positive finite frame durations (ms) into the 4-bin [`FrameTimeHistogram`]:
+/// `< 8.3ms`, `[8.3, 16.7)ms`, `[16.7, 33.34]ms`, and `> 33.34ms`.
+pub fn compute_frametime_histogram(frame_times_ms: &[f32]) -> FrameTimeHistogram {
+    let mut hist = FrameTimeHistogram::default();
+    for &dt in frame_times_ms {
+        if !dt.is_finite() || dt <= 0.0 {
+            continue;
+        }
+        if dt < HIST_BUCKET_UNDER_8_3_MS {
+            hist.under_8_3_ms = hist.under_8_3_ms.saturating_add(1);
+        } else if dt < HIST_BUCKET_UNDER_16_7_MS {
+            hist.ms_8_3_to_16_7 = hist.ms_8_3_to_16_7.saturating_add(1);
+        } else if dt <= BENCHMARK_STUTTER_THRESHOLD_MS {
+            hist.ms_16_7_to_33_3 = hist.ms_16_7_to_33_3.saturating_add(1);
+        } else {
+            hist.over_33_3_ms = hist.over_33_3_ms.saturating_add(1);
+        }
+    }
+    hist
+}
+
+/// Pure, bounded-memory benchmark capture state machine driven by caller-supplied `Instant`.
+#[derive(Debug, Clone)]
+pub struct BenchmarkCapture {
+    exe_name: String,
+    started_at: Instant,
+    duration_limit: Option<Duration>,
+    frame_times_ms: Vec<f32>,
+    active: bool,
+    last_result: Option<BenchmarkResult>,
+}
+
+impl BenchmarkCapture {
+    /// Start capturing frame times for `exe_name`.
+    ///
+    /// Passing `duration_secs == None` or `Some(0)` configures manual stop mode (`is_expired`
+    /// always returns `false`).
+    pub fn start(exe_name: impl Into<String>, duration_secs: Option<u32>, now: Instant) -> Self {
+        let duration_limit = duration_secs
+            .filter(|&secs| secs > 0)
+            .map(|secs| Duration::from_secs(u64::from(secs)));
+        Self {
+            exe_name: exe_name.into(),
+            started_at: now,
+            duration_limit,
+            frame_times_ms: Vec::new(),
+            active: true,
+            last_result: None,
+        }
+    }
+
+    /// Append valid positive finite frame durations (ms) up to [`BENCHMARK_SAMPLE_CAP`].
+    pub fn push_frame_times_ms(&mut self, dts_ms: &[f32]) {
+        if !self.active {
+            return;
+        }
+        for &dt in dts_ms {
+            if self.frame_times_ms.len() >= BENCHMARK_SAMPLE_CAP {
+                break;
+            }
+            if dt.is_finite() && dt > 0.0 {
+                self.frame_times_ms.push(dt);
+            }
+        }
+    }
+
+    /// Return `true` while capture is active and has not yet been finished.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Return `true` when capture is active and its configured duration limit has elapsed.
+    pub fn is_expired(&self, now: Instant) -> bool {
+        self.active
+            && self
+                .duration_limit
+                .is_some_and(|limit| now.saturating_duration_since(self.started_at) >= limit)
+    }
+
+    /// Produce a [`BenchmarkStatus`] snapshot at `now`.
+    pub fn status(&self, now: Instant) -> BenchmarkStatus {
+        if !self.active {
+            let last_count = self.last_result.as_ref().map_or(0, |r| r.sample_count);
+            let last_dur = self.last_result.as_ref().map_or(0.0, |r| r.duration_secs);
+            return BenchmarkStatus {
+                active: false,
+                target_exe: None,
+                elapsed_secs: last_dur,
+                remaining_secs: None,
+                frame_count: last_count,
+                last_result: self.last_result.clone(),
+            };
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let remaining_secs = self
+            .duration_limit
+            .map(|limit| limit.saturating_sub(elapsed).as_secs_f32());
+        BenchmarkStatus {
+            active: true,
+            target_exe: Some(self.exe_name.clone()),
+            elapsed_secs: elapsed.as_secs_f32(),
+            remaining_secs,
+            frame_count: self.frame_times_ms.len() as u64,
+            last_result: self.last_result.clone(),
+        }
+    }
+
+    /// Stop capture, compute exact summary metrics and 4-bucket histogram, record `last_result`,
+    /// and return it. Calling `finish` again after completion returns the stored result.
+    pub fn finish(&mut self, now: Instant) -> BenchmarkResult {
+        if !self.active {
+            return self.last_result.clone().unwrap_or_default();
+        }
+        self.active = false;
+
+        let duration_secs = now.saturating_duration_since(self.started_at).as_secs_f32();
+        let sample_count = self.frame_times_ms.len() as u64;
+        let histogram = compute_frametime_histogram(&self.frame_times_ms);
+
+        let (avg_fps, fps_1_low, fps_01_low, p95_ft_ms, p99_ft_ms, stutter_pct) =
+            if sample_count == 0 {
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            } else {
+                let mut sum_ms = 0.0f64;
+                let mut dts_f64 = Vec::with_capacity(self.frame_times_ms.len());
+                for &dt in &self.frame_times_ms {
+                    let v = dt as f64;
+                    sum_ms += v;
+                    dts_f64.push(v);
+                }
+                let avg_fps = if sum_ms > 0.0 {
+                    (1000.0 * sample_count as f64 / sum_ms) as f32
+                } else {
+                    0.0
+                };
+                let (fps_1_low, fps_01_low) = compute_lows_from_intervals(&mut dts_f64);
+                // `compute_lows_from_intervals` sorts descending; reverse for ascending R-8 quantiles.
+                dts_f64.reverse();
+                let p95_ft_ms = quantile_r8(&dts_f64, 0.95).unwrap_or(0.0) as f32;
+                let p99_ft_ms = quantile_r8(&dts_f64, 0.99).unwrap_or(0.0) as f32;
+                let stutter_pct = (histogram.over_33_3_ms as f64 * 100.0 / sample_count as f64) as f32;
+                (avg_fps, fps_1_low, fps_01_low, p95_ft_ms, p99_ft_ms, stutter_pct)
+            };
+
+        self.frame_times_ms.clear();
+        let result = BenchmarkResult {
+            exe_name: self.exe_name.clone(),
+            duration_secs,
+            sample_count,
+            avg_fps,
+            fps_1_low,
+            fps_01_low,
+            p95_ft_ms,
+            p99_ft_ms,
+            stutter_pct,
+            histogram,
+            finished_unix_ms: Utc::now().timestamp_millis(),
+        };
+        self.last_result = Some(result.clone());
+        result
+    }
 }

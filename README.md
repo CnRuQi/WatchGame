@@ -4,7 +4,7 @@ WatchGame 是一款使用纯 Rust (`x86_64-pc-windows-gnu`) 构建的轻量级 W
 
 ## 相对 GamePPLite 的关键改进
 
-- **零内核句柄泄漏**：业务结构体严禁保存裸 `HANDLE`，所有内核对象统一由 `OwnedWinHandle`（内部封装 `std::os::windows::io::OwnedHandle`）、`JobObjectGuard`、`SingleInstanceGuard` 及 `RegKeyGuard` 托管；按需进程扫描采用 `K32EnumProcesses`（无快照句柄），实测 50 轮采样 `delta = 0`。
+- **零内核句柄泄漏**：业务结构体严禁保存裸 `HANDLE`，所有内核对象统一由 `OwnedWinHandle`（内部封装 `std::os::windows::io::OwnedHandle`）、`JobObjectGuard`、`SingleInstanceGuard` 及 `RegKeyGuard` 托管；按需进程扫描采用 `K32EnumProcesses` 枚举 PID，并仅在用户停留在「进程监控」页时临时创建一个即用即关的 Toolhelp 快照补齐线程数，实测 50 轮采样 `delta = 0`。
 - **零全局定时器污染**：全工程禁用 `timeBeginPeriod(1)`，采样调度统一使用 `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` 与手动重置 Win32 `Event`（`CancelSignal`）。
 - **纯原生多线程架构**：`std::thread` + `crossbeam-channel` + `arc-swap`，无 `tokio` / `skia-safe` / `ferrisetw` / `egui_plot`。
 - **内核事件驱动会话生命周期**：通过 `WaitForMultipleObjects` 直接监听游戏进程句柄，实测强杀进程 ~110–170ms 内即可感知 `process_exited` 并原子落库，无需高频轮询。

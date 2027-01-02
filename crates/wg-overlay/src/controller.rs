@@ -65,6 +65,7 @@ const HOTKEY_TOGGLE_VISIBLE_ID: i32 = 1;
 const HOTKEY_TOGGLE_LOCK_ID: i32 = 2;
 const HOTKEY_RESET_LOWS_ID: i32 = 3;
 const HOTKEY_CYCLE_PRESET_ID: i32 = 4;
+const HOTKEY_BENCHMARK_ID: i32 = 5;
 
 thread_local! {
     static HOOK_OVERLAY_HWND: Cell<isize> = const { Cell::new(0) };
@@ -92,6 +93,7 @@ pub enum OverlayEvent {
     ToggleLock,
     ResetLows,
     CyclePreset,
+    ToggleBenchmark,
     PositionDragged { offset_x: i32, offset_y: i32 },
     MouseActivity { timestamp_ns: u64 },
 }
@@ -122,6 +124,7 @@ enum OverlayCommand {
     SetTargetPid(Option<u32>),
     SetExcludeFromCapture(bool),
     SetMouseRawInput(bool),
+    SetBenchmarkHotkey(String),
     ForceRedraw,
     Shutdown,
 }
@@ -298,10 +301,12 @@ struct HotKeySet {
     toggle_lock: Option<HotKeyRegistration>,
     reset_lows: Option<HotKeyRegistration>,
     cycle_preset: Option<HotKeyRegistration>,
+    benchmark: Option<HotKeyRegistration>,
     bound_toggle: String,
     bound_lock: String,
     bound_reset: String,
     bound_cycle_preset: String,
+    bound_benchmark: String,
 }
 
 impl HotKeySet {
@@ -311,10 +316,12 @@ impl HotKeySet {
             toggle_lock: None,
             reset_lows: None,
             cycle_preset: None,
+            benchmark: None,
             bound_toggle: String::new(),
             bound_lock: String::new(),
             bound_reset: String::new(),
             bound_cycle_preset: String::new(),
+            bound_benchmark: String::new(),
         }
     }
 
@@ -365,11 +372,23 @@ impl HotKeySet {
         }
     }
 
+    fn sync_benchmark(&mut self, hwnd: HWND, hotkey: &str) {
+        if self.bound_benchmark != hotkey {
+            self.benchmark = None;
+            self.bound_benchmark = hotkey.to_string();
+            if !hotkey.trim().is_empty() {
+                self.benchmark =
+                    HotKeyRegistration::try_register(hwnd, HOTKEY_BENCHMARK_ID, hotkey);
+            }
+        }
+    }
+
     fn clear(&mut self) {
         self.toggle_visible = None;
         self.toggle_lock = None;
         self.reset_lows = None;
         self.cycle_preset = None;
+        self.benchmark = None;
     }
 }
 
@@ -389,6 +408,8 @@ struct WindowState {
     last_size: (i32, i32),
     last_bounds: RectI,
     last_origin: (i32, i32),
+    last_scene: Option<crate::layout::OverlayScene>,
+    last_topmost_assert: Instant,
     hotkeys: HotKeySet,
     raw_input: RawInputGuard,
     epoch: Instant,
@@ -512,19 +533,49 @@ impl WindowState {
         self.last_dpi = dpi;
         let dpi_scale = (dpi as f32 / 96.0).clamp(0.5, 4.0);
 
-        let need_render = force_redraw || !self.visible || created_renderer || dpi_changed;
+        let _ = force_redraw;
         let prev_size = self.last_size;
-        if need_render {
+        let mut rasterized = false;
+        {
             let snap = self.snapshot.load();
+            // Preview must be legible over arbitrary desktop backgrounds even if the user's saved
+            // background opacity is near zero (previously bg_opacity=0 made preview look invisible).
+            let preview_cfg_holder;
+            let render_cfg = if self.config.preview_mode && self.config.bg_opacity < 0.6 {
+                preview_cfg_holder = OverlayConfig {
+                    bg_opacity: 0.86,
+                    bg_blur: false,
+                    ..self.config.clone()
+                };
+                &preview_cfg_holder
+            } else {
+                &self.config
+            };
             let Some(renderer) = self.renderer.as_mut() else {
                 return;
             };
-            match renderer.render_snapshot_scaled(&self.config, &snap, dpi_scale) {
-                Ok((w, h)) => {
-                    self.last_size = (w as i32, h as i32);
+            match renderer.build_measured_scene(render_cfg, &snap, dpi_scale) {
+                Ok(scene) => {
+                    // Skip Direct2D rasterization + GDI layered-window blit + topmost SetWindowPos
+                    // when the composed scene is pixel-identical to what is already on screen.
+                    // Previously WM_TIMER (4 Hz) forced a full redraw & blit even on static values.
+                    let scene_changed = self.last_scene.as_ref() != Some(&scene);
+                    if !self.visible || created_renderer || dpi_changed || scene_changed {
+                        match renderer.render_scene(&scene) {
+                            Ok(()) => {
+                                self.last_size = (scene.width as i32, scene.height as i32);
+                                self.last_scene = Some(scene);
+                                rasterized = true;
+                            }
+                            Err(err) => {
+                                error!(error = %err, "overlay frame render failed");
+                                return;
+                            }
+                        }
+                    }
                 }
                 Err(err) => {
-                    error!(error = %err, "overlay frame render failed");
+                    error!(error = %err, "overlay scene layout failed");
                     return;
                 }
             }
@@ -551,7 +602,8 @@ impl WindowState {
                 )
             };
 
-            if need_render || bounds_changed || origin != self.last_origin {
+            let pos_moved = origin != self.last_origin;
+            if rasterized || bounds_changed || pos_moved {
                 self.last_origin = origin;
                 if let Some(renderer) = self.renderer.as_ref() {
                     if let Err(err) = renderer.present_to_window(hwnd, origin.0, origin.1) {
@@ -574,10 +626,12 @@ impl WindowState {
                     SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
+            self.last_topmost_assert = Instant::now();
             self.visible = true;
             self.set_timer_active(hwnd, true);
-        } else if need_render || bounds_changed {
-            // Re-assert topmost while focused in game without stealing focus.
+        } else if bounds_changed || self.last_topmost_assert.elapsed() >= std::time::Duration::from_secs(2) {
+            // Re-assert topmost at most once every 2s (or on bounds change) instead of every 250ms.
+            self.last_topmost_assert = Instant::now();
             let z_flags = if self.config.preview_mode {
                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
             } else {
@@ -603,6 +657,7 @@ impl WindowState {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             self.visible = false;
         }
+        self.last_scene = None;
         if self.renderer.take().is_some() {
             self.renderer_active.store(false, Ordering::Release);
             debug!("overlay renderer released while hidden");
@@ -707,6 +762,9 @@ impl WindowState {
                 }
                 OverlayCommand::SetMouseRawInput(enable) => {
                     self.raw_input.set_enabled(enable);
+                }
+                OverlayCommand::SetBenchmarkHotkey(hotkey) => {
+                    self.hotkeys.sync_benchmark(hwnd, &hotkey);
                 }
                 OverlayCommand::ForceRedraw => {
                     need_redraw = true;
@@ -874,6 +932,12 @@ impl OverlayController {
         self.send(OverlayCommand::SetMouseRawInput(enabled));
     }
 
+    /// Register or replace the global hotkey used to toggle benchmark recording (`HOTKEY_BENCHMARK_ID = 5`).
+    /// Pass an empty string to unregister.
+    pub fn set_benchmark_hotkey(&self, hotkey: String) {
+        self.send(OverlayCommand::SetBenchmarkHotkey(hotkey));
+    }
+
     pub fn force_redraw(&self) {
         self.send(OverlayCommand::ForceRedraw);
     }
@@ -1001,6 +1065,8 @@ fn run_overlay_thread(
         last_size: (1, 1),
         last_bounds: RectI::new(0, 0, 1, 1),
         last_origin: (0, 0),
+        last_scene: None,
+        last_topmost_assert: Instant::now(),
         hotkeys: HotKeySet::empty(),
         raw_input: RawInputGuard::new(hwnd),
         epoch: Instant::now(),
@@ -1111,6 +1177,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                     HOTKEY_CYCLE_PRESET_ID => {
                         let _ = state.event_tx.try_send(OverlayEvent::CyclePreset);
+                    }
+                    HOTKEY_BENCHMARK_ID => {
+                        let _ = state.event_tx.try_send(OverlayEvent::ToggleBenchmark);
                     }
                     _ => {}
                 }

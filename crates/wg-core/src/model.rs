@@ -357,6 +357,79 @@ pub struct WeatherInfo {
     pub updated_unix_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FrameTimeHistogram {
+    pub under_8_3_ms: u64,
+    pub ms_8_3_to_16_7: u64,
+    pub ms_16_7_to_33_3: u64,
+    pub over_33_3_ms: u64,
+}
+
+impl FrameTimeHistogram {
+    /// Total number of frame-time samples recorded across all four buckets.
+    pub fn total(&self) -> u64 {
+        self.under_8_3_ms
+            .saturating_add(self.ms_8_3_to_16_7)
+            .saturating_add(self.ms_16_7_to_33_3)
+            .saturating_add(self.over_33_3_ms)
+    }
+
+    /// Percentage share `[0.0, 100.0]` for each bucket; returns zeros when empty.
+    pub fn bucket_pcts(&self) -> [f32; 4] {
+        let total = self.total();
+        if total == 0 {
+            return [0.0; 4];
+        }
+        let denom = total as f64;
+        [
+            (self.under_8_3_ms as f64 * 100.0 / denom) as f32,
+            (self.ms_8_3_to_16_7 as f64 * 100.0 / denom) as f32,
+            (self.ms_16_7_to_33_3 as f64 * 100.0 / denom) as f32,
+            (self.over_33_3_ms as f64 * 100.0 / denom) as f32,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct BenchmarkResult {
+    pub exe_name: String,
+    pub duration_secs: f32,
+    pub sample_count: u64,
+    pub avg_fps: f32,
+    pub fps_1_low: f32,
+    pub fps_01_low: f32,
+    pub p95_ft_ms: f32,
+    pub p99_ft_ms: f32,
+    pub stutter_pct: f32,
+    pub histogram: FrameTimeHistogram,
+    pub finished_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct BenchmarkStatus {
+    pub active: bool,
+    pub target_exe: Option<String>,
+    pub elapsed_secs: f32,
+    pub remaining_secs: Option<f32>,
+    pub frame_count: u64,
+    pub last_result: Option<BenchmarkResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AlertState {
+    pub cpu_overheat: bool,
+    pub gpu_overheat: bool,
+    pub low_fps: bool,
+    pub summary: String,
+}
+
+impl AlertState {
+    /// Return `true` when any alert flag is currently active.
+    pub fn any(&self) -> bool {
+        self.cpu_overheat || self.gpu_overheat || self.low_fps
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MetricsSnapshot {
     pub timestamp_unix_ms: i64,
@@ -372,6 +445,10 @@ pub struct MetricsSnapshot {
     pub diagnostics: SelfDiagnostics,
     #[serde(default)]
     pub weather: Option<WeatherInfo>,
+    #[serde(default)]
+    pub benchmark: BenchmarkStatus,
+    #[serde(default)]
+    pub alerts: AlertState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -398,6 +475,8 @@ pub struct SessionSummary {
     pub render_api: RenderApi,
     pub sample_count: u64,
     pub is_mock: bool,
+    #[serde(default)]
+    pub is_benchmark: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

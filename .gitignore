@@ -19,3 +19,6 @@ dist/*.zip
 dist/watchgame-*
 dist/SHA256SUMS.txt
 dist/version.json
+
+# Local reverse-engineering scratch workspace
+/gpp-re/

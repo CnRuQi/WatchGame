@@ -131,6 +131,11 @@ enum WriteCmd {
         update: EndSessionUpdate,
         reply: ReplyTx<()>,
     },
+    MarkSessionBenchmark {
+        session_id: i64,
+        is_benchmark: bool,
+        reply: ReplyTx<()>,
+    },
     ListSessions {
         limit: usize,
         reply: ReplyTx<Vec<SessionSummary>>,
@@ -389,6 +394,15 @@ impl StorageHandle {
             end_reason,
         };
         self.request(|reply| WriteCmd::EndSession { update, reply })
+    }
+
+    /// Flush pending buffers and mark or clear the benchmark flag on an existing session row.
+    pub fn mark_session_benchmark(&self, session_id: i64, is_benchmark: bool) -> Result<()> {
+        self.request(|reply| WriteCmd::MarkSessionBenchmark {
+            session_id,
+            is_benchmark,
+            reply,
+        })
     }
 
     /// Flush pending buffers and list recent sessions ordered by `start_time DESC`.
@@ -669,6 +683,23 @@ fn writer_loop(
                 );
                 let _ = reply.send(res);
             }
+            WriteCmd::MarkSessionBenchmark {
+                session_id,
+                is_benchmark,
+                reply,
+            } => {
+                let res = flush_buffers(
+                    &mut db,
+                    &mut pending_samples,
+                    &mut pending_snapshots,
+                    None,
+                    &mut last_flush,
+                    &mut backoff,
+                    &counters,
+                )
+                .and_then(|()| db.mark_session_benchmark(session_id, is_benchmark));
+                let _ = reply.send(res);
+            }
             WriteCmd::ListSessions { limit, reply } => {
                 let res = flush_buffers(
                     &mut db,
@@ -882,6 +913,9 @@ fn writer_loop(
                             let _ = reply.send(Err(StorageError::ChannelClosed));
                         }
                         WriteCmd::StartSession { reply, .. } => {
+                            let _ = reply.send(Err(StorageError::ChannelClosed));
+                        }
+                        WriteCmd::MarkSessionBenchmark { reply, .. } => {
                             let _ = reply.send(Err(StorageError::ChannelClosed));
                         }
                     }

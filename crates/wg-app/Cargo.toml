@@ -25,6 +25,7 @@ wg-overlay.workspace = true
 wg-sensors.workspace = true
 wg-storage.workspace = true
 zip.workspace = true
+png.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

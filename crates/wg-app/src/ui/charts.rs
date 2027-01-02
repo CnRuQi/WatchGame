@@ -1,9 +1,23 @@
-use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
-use wg_core::model::{DiagPoint, SessionSampleRow};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, LayerId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    Vec2,
+};
+use wg_core::model::{DiagPoint, FrameTimeHistogram};
 
-use super::theme::{mono_font, regular_font, MiuixPalette, RADIUS_INNER};
+use super::theme::{
+    bold_font, histogram_bucket_colors, mono_font, regular_font, MiuixPalette, RADIUS_INNER,
+    RADIUS_SMALL,
+};
 
 const FRAMETIME_CAP_MS: f32 = 50.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SparklineMeta<'a> {
+    pub label: &'a str,
+    pub unit: &'a str,
+    pub decimals: usize,
+    pub sample_interval_ms: u64,
+}
 
 fn draw_dashed_hline(painter: &egui::Painter, rect: Rect, y: f32, color: Color32) {
     let mut x = rect.left();
@@ -27,7 +41,76 @@ fn draw_chart_backdrop(painter: &egui::Painter, rect: Rect, p: &MiuixPalette) {
     );
 }
 
-/// 无轴无网格迷你趋势线（对齐 nano-stat Sparkline 节奏），用于硬件总览卡 60 点实时走势。
+/// Shared unclipped floating tooltip rendered onto `Order::Tooltip` with auto left/right flip.
+pub fn paint_chart_tooltip(
+    ui: &Ui,
+    p: &MiuixPalette,
+    anchor_x: f32,
+    anchor_y: f32,
+    chart_rect: Rect,
+    title: &str,
+    rows: &[(Color32, &str, String)],
+) {
+    let layer = LayerId::new(Order::Tooltip, egui::Id::new("wg_chart_tooltip_layer"));
+    let painter = ui.ctx().layer_painter(layer);
+
+    let title_g = painter.layout_no_wrap(title.to_string(), mono_font(10.5), p.text_secondary);
+    let mut content_w = title_g.size().x + 20.0;
+    let mut row_galleys = Vec::with_capacity(rows.len());
+    for (col, label, val) in rows {
+        let lg = painter.layout_no_wrap((*label).to_string(), regular_font(10.5), p.text_secondary);
+        let vg = painter.layout_no_wrap(val.clone(), mono_font(11.0), p.text_primary);
+        let need = 22.0 + lg.size().x + 12.0 + vg.size().x + 12.0;
+        if need > content_w {
+            content_w = need;
+        }
+        row_galleys.push((*col, lg, vg));
+    }
+    let box_w = content_w.clamp(124.0, 290.0);
+    let line_h = 17.0_f32;
+    let box_h = 24.0 + line_h * rows.len() as f32 + 6.0;
+
+    let screen = ui.ctx().screen_rect();
+    let bx = if anchor_x + 12.0 + box_w > screen.right() - 8.0 {
+        (anchor_x - 12.0 - box_w).max(screen.left() + 8.0)
+    } else {
+        anchor_x + 12.0
+    };
+    let preferred_y = anchor_y.clamp(chart_rect.top() - 4.0, chart_rect.bottom() - box_h);
+    let by = preferred_y.clamp(screen.top() + 8.0, (screen.bottom() - box_h - 8.0).max(screen.top() + 8.0));
+    let tip = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(box_w, box_h));
+
+    painter.add(p.popup_shadow.as_shape(tip, CornerRadius::same(RADIUS_SMALL)));
+    painter.rect_filled(tip, CornerRadius::same(RADIUS_SMALL), p.bg_surface);
+    painter.rect_stroke(
+        tip,
+        CornerRadius::same(RADIUS_SMALL),
+        Stroke::new(1.0_f32, p.border_control),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(tip.left() + 10.0, tip.top() + 6.0),
+        title_g,
+        p.text_secondary,
+    );
+    for (i, (col, lg, vg)) in row_galleys.into_iter().enumerate() {
+        let cy = tip.top() + 24.0 + (i as f32 + 0.5) * line_h;
+        painter.circle_filled(Pos2::new(tip.left() + 13.0, cy), 3.0, col);
+        painter.galley(
+            Pos2::new(tip.left() + 21.0, cy - lg.size().y * 0.5),
+            lg,
+            p.text_secondary,
+        );
+        let vw = vg.size().x;
+        painter.galley(
+            Pos2::new(tip.right() - 10.0 - vw, cy - vg.size().y * 0.5),
+            vg,
+            p.text_primary,
+        );
+    }
+}
+
+/// 无轴无网格迷你趋势线（支持悬停十字准星、精确 Tooltip 与冷启动预热提示）。
 pub fn draw_sparkline(
     ui: &mut Ui,
     p: &MiuixPalette,
@@ -35,9 +118,10 @@ pub fn draw_sparkline(
     color: Color32,
     max_val: f32,
     height: f32,
+    meta: Option<SparklineMeta<'_>>,
 ) {
     let desired = egui::vec2(ui.available_width().max(48.0), height.max(20.0));
-    let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
     let bg = if p.is_dark {
@@ -48,6 +132,13 @@ pub fn draw_sparkline(
     painter.rect_filled(rect, CornerRadius::same(8), bg);
 
     if data.is_empty() {
+        painter.text(
+            Pos2::new(rect.left() + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            "采样预热中…",
+            regular_font(9.5),
+            p.text_tertiary,
+        );
         return;
     }
 
@@ -63,18 +154,19 @@ pub fn draw_sparkline(
     };
 
     let n = data.len();
+    let y_of = |raw: f32| -> f32 {
+        let v = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+        plot.bottom() - (v / ceiling).clamp(0.0, 1.0) * plot.height()
+    };
     let pts: Vec<Pos2> = if n == 1 {
-        let v = data[0].max(0.0);
-        let y = plot.bottom() - (v / ceiling).clamp(0.0, 1.0) * plot.height();
+        let y = y_of(data[0]);
         vec![Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)]
     } else {
         data.iter()
             .enumerate()
             .map(|(i, &raw)| {
-                let v = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
                 let x = plot.left() + (i as f32 / (n - 1) as f32) * plot.width();
-                let y = plot.bottom() - (v / ceiling).clamp(0.0, 1.0) * plot.height();
-                Pos2::new(x, y)
+                Pos2::new(x, y_of(raw))
             })
             .collect()
     };
@@ -94,12 +186,56 @@ pub fn draw_sparkline(
         ];
         painter.add(egui::Shape::convex_polygon(poly, fill_col, Stroke::NONE));
     }
-    painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, color)));
+    painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.8_f32, color)));
+
+    // Cold-start polish: hint + end dot when fewer than 3 samples have arrived.
+    if n < 3 {
+        if let Some(last_pt) = pts.last() {
+            painter.circle_filled(*last_pt, 2.5, color);
+        }
+        if height >= 36.0 {
+            painter.text(
+                Pos2::new(rect.left() + 8.0, rect.bottom() - 5.0),
+                Align2::LEFT_BOTTOM,
+                "采样预热中…",
+                regular_font(9.5),
+                p.text_tertiary,
+            );
+        }
+    }
+
+    if let (Some(hp), Some(m)) = (resp.hover_pos(), meta) {
+        if rect.contains(hp) && !data.is_empty() {
+            let frac = ((hp.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
+            let idx = if n == 1 {
+                0
+            } else {
+                ((n - 1) as f32 * frac).round() as usize
+            };
+            let cx = if n == 1 { plot.right() } else { pts[idx].x };
+            let cy = y_of(data[idx]);
+            painter.line_segment(
+                [Pos2::new(cx, plot.top()), Pos2::new(cx, rect.bottom())],
+                Stroke::new(1.0_f32, p.border_control),
+            );
+            painter.circle_filled(Pos2::new(cx, cy), 4.0, p.bg_surface);
+            painter.circle_filled(Pos2::new(cx, cy), 2.5, color);
+            let secs_ago = ((n.saturating_sub(1).saturating_sub(idx)) as u64 * m.sample_interval_ms) as f32 / 1000.0;
+            let title = if secs_ago < 0.2 {
+                "当前".to_string()
+            } else {
+                format!("-{secs_ago:.0}s")
+            };
+            let dec = m.decimals;
+            let val_txt = format!("{:.dec$} {}", data[idx].max(0.0), m.unit);
+            paint_chart_tooltip(ui, p, cx, rect.top(), rect, &title, &[(color, m.label, val_txt)]);
+        }
+    }
 }
 
 pub fn draw_frametime_chart(ui: &mut Ui, p: &MiuixPalette, history: &[f32], height: f32) {
     let desired = egui::vec2(ui.available_width().max(120.0), height);
-    let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
     draw_chart_backdrop(&painter, rect, p);
@@ -142,39 +278,25 @@ pub fn draw_frametime_chart(ui: &mut Ui, p: &MiuixPalette, history: &[f32], heig
             label_col,
         );
     }
-    painter.text(
-        Pos2::new(plot_rect.right() + 6.0, plot_rect.top()),
-        Align2::LEFT_TOP,
-        "50ms",
-        mono_font(9.5),
-        p.text_tertiary,
-    );
-    painter.text(
-        Pos2::new(plot_rect.right() + 6.0, plot_rect.bottom()),
-        Align2::LEFT_BOTTOM,
-        "0ms",
-        mono_font(9.5),
-        p.text_tertiary,
-    );
+    painter.text(Pos2::new(plot_rect.right() + 6.0, plot_rect.top()), Align2::LEFT_TOP, "50ms", mono_font(9.5), p.text_tertiary);
+    painter.text(Pos2::new(plot_rect.right() + 6.0, plot_rect.bottom()), Align2::LEFT_BOTTOM, "0ms", mono_font(9.5), p.text_tertiary);
 
     if history.len() < 2 {
-        painter.text(
-            plot_rect.center(),
-            Align2::CENTER_CENTER,
-            "等待帧时间采样...",
-            regular_font(12.0),
-            p.text_tertiary,
-        );
+        painter.text(plot_rect.center(), Align2::CENTER_CENTER, "等待帧时间采样...", regular_font(12.0), p.text_tertiary);
         return;
     }
 
     let n = history.len();
-    let mut pts = Vec::with_capacity(n);
-    for (i, &ms) in history.iter().enumerate() {
-        let x = plot_rect.left() + (i as f32 / (n - 1) as f32) * plot_rect.width();
-        let y = y_of(ms);
-        pts.push(Pos2::new(x, y));
-    }
+    let pts: Vec<Pos2> = history
+        .iter()
+        .enumerate()
+        .map(|(i, &ms)| {
+            Pos2::new(
+                plot_rect.left() + (i as f32 / (n - 1) as f32) * plot_rect.width(),
+                y_of(ms),
+            )
+        })
+        .collect();
 
     let line_col = p.primary_accent;
     let fill_col = Color32::from_rgba_unmultiplied(
@@ -192,7 +314,7 @@ pub fn draw_frametime_chart(ui: &mut Ui, p: &MiuixPalette, history: &[f32], heig
         ];
         painter.add(egui::Shape::convex_polygon(poly, fill_col, Stroke::NONE));
     }
-    painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, line_col)));
+    painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, line_col)));
 
     let peak = history.iter().copied().fold(0.0_f32, f32::max);
     let last = history.last().copied().unwrap_or(0.0);
@@ -203,6 +325,41 @@ pub fn draw_frametime_chart(ui: &mut Ui, p: &MiuixPalette, history: &[f32], heig
         mono_font(10.0),
         p.text_secondary,
     );
+
+    if let Some(hp) = resp.hover_pos() {
+        if plot_rect.contains(hp) {
+            let frac = ((hp.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0);
+            let idx = ((n - 1) as f32 * frac).round() as usize;
+            let ms = history[idx].max(0.01);
+            let pt = pts[idx];
+            let (tag, tag_col) = if ms > 33.34 {
+                ("卡顿", p.status_danger_text)
+            } else if ms >= 16.67 {
+                ("偏高", p.status_warn_text)
+            } else {
+                ("流畅", p.status_ok_text)
+            };
+            painter.line_segment(
+                [Pos2::new(pt.x, plot_rect.top()), Pos2::new(pt.x, plot_rect.bottom())],
+                Stroke::new(1.0_f32, p.border_control),
+            );
+            painter.circle_filled(pt, 4.5, p.bg_surface);
+            painter.circle_filled(pt, 3.0, tag_col);
+            let eq_fps = (1000.0 / ms).min(999.0);
+            paint_chart_tooltip(
+                ui,
+                p,
+                pt.x,
+                plot_rect.top(),
+                plot_rect,
+                &format!("帧 #{idx} · {tag}"),
+                &[
+                    (tag_col, "帧时间", format!("{ms:.2} ms")),
+                    (p.primary_accent, "等效帧率", format!("≈{eq_fps:.0} FPS")),
+                ],
+            );
+        }
+    }
 }
 
 pub fn draw_core_bars(
@@ -220,13 +377,7 @@ pub fn draw_core_bars(
     draw_chart_backdrop(&painter, rect, p);
 
     if usages.is_empty() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "暂无逻辑核数据",
-            regular_font(11.5),
-            p.text_tertiary,
-        );
+        painter.text(rect.center(), Align2::CENTER_CENTER, "暂无逻辑核数据", regular_font(11.5), p.text_tertiary);
         return;
     }
 
@@ -236,7 +387,7 @@ pub fn draw_core_bars(
     let gap = (slot_w * 0.22).clamp(2.0, 6.0);
     let bar_w = (slot_w - gap).max(2.5);
     let hover_pos = resp.hover_pos();
-    let mut hovered_info: Option<String> = None;
+    let mut hovered: Option<(usize, bool, f32, f32, Rect)> = None;
 
     let track_col = if p.is_dark {
         Color32::from_rgb(0x20, 0x24, 0x2D)
@@ -257,11 +408,7 @@ pub fn draw_core_bars(
         painter.rect_filled(bg_bar, CornerRadius::same(br), track_col);
 
         let filled_h = bg_bar.height() * (clamped / 100.0);
-        let bar_color = if is_p {
-            p.p_core_accent
-        } else {
-            p.e_core_accent
-        };
+        let bar_color = if is_p { p.p_core_accent } else { p.e_core_accent };
         if filled_h > 0.5 {
             let fg_bar = Rect::from_min_max(
                 Pos2::new(x, bg_bar.bottom() - filled_h.max(2.0)),
@@ -270,154 +417,44 @@ pub fn draw_core_bars(
             painter.rect_filled(fg_bar, CornerRadius::same(br), bar_color);
         }
 
+        if let Some(hp) = hover_pos {
+            if hp.x >= x - gap * 0.5 && hp.x <= x + bar_w + gap * 0.5 && rect.contains(hp) {
+                hovered = Some((i, is_p, clamped, clk, bg_bar));
+                painter.rect_stroke(
+                    bg_bar.expand(1.5),
+                    CornerRadius::same(br),
+                    Stroke::new(1.3_f32, p.primary_accent),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+
         if n <= 24 || i % 2 == 0 {
             painter.text(
                 Pos2::new(x + bar_w * 0.5, plot.bottom()),
                 Align2::CENTER_BOTTOM,
                 format!("{i}"),
                 mono_font(8.5),
-                if is_p {
-                    p.text_secondary
-                } else {
-                    p.e_core_text
-                },
+                if is_p { p.text_secondary } else { p.e_core_text },
             );
         }
-
-        if let Some(hp) = hover_pos {
-            if hp.x >= x && hp.x <= x + bar_w && hp.y >= rect.top() && hp.y <= rect.bottom() {
-                hovered_info = Some(format!(
-                    "逻辑核 #{i} ({})  占用 {clamped:.1}%  频率 {clk:.0} MHz",
-                    if is_p { "P核" } else { "E核" }
-                ));
-            }
-        }
     }
 
-    if let Some(tip) = hovered_info {
-        resp.on_hover_text(tip);
-    }
-}
-
-pub fn draw_session_multi_chart(
-    ui: &mut Ui,
-    p: &MiuixPalette,
-    samples: &[SessionSampleRow],
-    height: f32,
-) {
-    let desired = egui::vec2(ui.available_width().max(160.0), height);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
-    let painter = ui.painter_at(rect);
-
-    draw_chart_backdrop(&painter, rect, p);
-
-    if samples.len() < 2 {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "样本数不足，无法绘制曲线",
-            regular_font(12.0),
-            p.text_tertiary,
+    if let Some((i, is_p, clamped, clk, bar_rect)) = hovered {
+        let kind = if is_p { "P核" } else { "E核" };
+        let col = if is_p { p.p_core_accent } else { p.e_core_accent };
+        paint_chart_tooltip(
+            ui,
+            p,
+            bar_rect.center().x,
+            bar_rect.top(),
+            rect,
+            &format!("逻辑核 #{i} ({kind})"),
+            &[
+                (col, "占用率", format!("{clamped:.1}%")),
+                (p.text_secondary, "频率", format!("{:.2} GHz", clk / 1000.0)),
+            ],
         );
-        return;
-    }
-
-    let plot = rect.shrink2(egui::vec2(14.0, 26.0));
-    for frac in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
-        let y = plot.bottom() - frac * plot.height();
-        painter.line_segment(
-            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(1.0_f32, p.chart_grid),
-        );
-    }
-
-    let max_fps = samples
-        .iter()
-        .map(|s| s.fps)
-        .fold(60.0_f32, f32::max)
-        .max(60.0)
-        * 1.1;
-
-    let stride = (samples.len() / 240).max(1);
-    let step_indices: Vec<usize> = (0..samples.len()).step_by(stride).collect();
-    let count = step_indices.len();
-
-    let x_of = |pos: usize| -> f32 {
-        if count <= 1 {
-            plot.left()
-        } else {
-            plot.left() + (pos as f32 / (count - 1) as f32) * plot.width()
-        }
-    };
-
-    let mut fps_pts = Vec::with_capacity(count);
-    let mut cpu_pts = Vec::with_capacity(count);
-    let mut gpu_pts = Vec::with_capacity(count);
-
-    for (pos, &idx) in step_indices.iter().enumerate() {
-        let s = &samples[idx];
-        let x = x_of(pos);
-        fps_pts.push(Pos2::new(
-            x,
-            plot.bottom() - (s.fps / max_fps).clamp(0.0, 1.0) * plot.height(),
-        ));
-        cpu_pts.push(Pos2::new(
-            x,
-            plot.bottom() - (s.cpu_usage_pct / 100.0).clamp(0.0, 1.0) * plot.height(),
-        ));
-        gpu_pts.push(Pos2::new(
-            x,
-            plot.bottom() - (s.gpu_usage_pct / 100.0).clamp(0.0, 1.0) * plot.height(),
-        ));
-    }
-
-    let fps_col = p.status_ok_text;
-    let cpu_col = p.primary_accent;
-    let gpu_col = p.status_warn_text;
-
-    painter.add(egui::Shape::line(cpu_pts, Stroke::new(1.6_f32, cpu_col)));
-    painter.add(egui::Shape::line(gpu_pts, Stroke::new(1.6_f32, gpu_col)));
-    painter.add(egui::Shape::line(fps_pts, Stroke::new(2.2_f32, fps_col)));
-
-    // Clean legend dots (zero Unicode bullets/emojis).
-    let ly = rect.top() + 12.0;
-    let mut lx = plot.left();
-    for (col, label) in [
-        (fps_col, format!("FPS (0-{max_fps:.0})")),
-        (cpu_col, "CPU% (0-100)".to_string()),
-        (gpu_col, "GPU% (0-100)".to_string()),
-    ] {
-        painter.circle_filled(Pos2::new(lx + 4.0, ly), 3.5, col);
-        let galley = painter.layout_no_wrap(label, regular_font(10.5), p.text_secondary);
-        let w = galley.size().x;
-        painter.galley(
-            Pos2::new(lx + 11.0, ly - galley.size().y * 0.5),
-            galley,
-            p.text_secondary,
-        );
-        lx += w + 26.0;
-    }
-
-    if let Some(hp) = resp.hover_pos() {
-        if plot.contains(hp) {
-            let frac = ((hp.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
-            let idx = ((samples.len() - 1) as f32 * frac).round() as usize;
-            let s = &samples[idx.min(samples.len() - 1)];
-            let cursor_col = Color32::from_rgba_unmultiplied(
-                p.text_tertiary.r(),
-                p.text_tertiary.g(),
-                p.text_tertiary.b(),
-                150,
-            );
-            painter.line_segment(
-                [Pos2::new(hp.x, plot.top()), Pos2::new(hp.x, plot.bottom())],
-                Stroke::new(1.0_f32, cursor_col),
-            );
-            resp.on_hover_text(format!(
-                "样本 #{idx}\nFPS: {:.1} (1% Low: {:.1})\nFrameTime: {:.2} ms\nCPU: {:.1}% | GPU: {:.1}%\nRAM: {:.0} MB | VRAM: {:.0} MB",
-                s.fps, s.fps_1_low, s.frame_time_ms, s.cpu_usage_pct, s.gpu_usage_pct, s.ram_used_mb, s.vram_used_mb
-            ));
-        }
     }
 }
 
@@ -429,19 +466,13 @@ pub fn draw_handle_chart(
     height: f32,
 ) {
     let desired = egui::vec2(ui.available_width().max(160.0), height);
-    let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
     draw_chart_backdrop(&painter, rect, p);
 
     if history.is_empty() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "等待自检句柄采样...",
-            regular_font(11.5),
-            p.text_tertiary,
-        );
+        painter.text(rect.center(), Align2::CENTER_CENTER, "等待自检句柄采样...", regular_font(11.5), p.text_tertiary);
         return;
     }
 
@@ -494,15 +525,20 @@ pub fn draw_handle_chart(
 
     let n = history.len();
     let line_col = p.primary_accent;
-    if n >= 2 {
-        let pts: Vec<Pos2> = history
+    let pts: Vec<Pos2> = if n >= 2 {
+        history
             .iter()
             .enumerate()
             .map(|(i, pt)| {
                 let x = plot.left() + (i as f32 / (n - 1) as f32) * plot.width();
                 Pos2::new(x, y_of(pt.handle_count as f32))
             })
-            .collect();
+            .collect()
+    } else {
+        vec![Pos2::new(plot.center().x, y_of(history[0].handle_count as f32))]
+    };
+
+    if n >= 2 {
         let fill_col = Color32::from_rgba_unmultiplied(
             line_col.r(),
             line_col.g(),
@@ -518,13 +554,9 @@ pub fn draw_handle_chart(
             ];
             painter.add(egui::Shape::convex_polygon(poly, fill_col, Stroke::NONE));
         }
-        painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, line_col)));
-    } else if let Some(pt) = history.first() {
-        painter.circle_filled(
-            Pos2::new(plot.center().x, y_of(pt.handle_count as f32)),
-            3.5,
-            line_col,
-        );
+        painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, line_col)));
+    } else {
+        painter.circle_filled(pts[0], 3.5, line_col);
     }
 
     painter.text(
@@ -534,4 +566,186 @@ pub fn draw_handle_chart(
         mono_font(9.5),
         p.text_secondary,
     );
+
+    if let Some(hp) = resp.hover_pos() {
+        if plot.contains(hp) && !pts.is_empty() {
+            let frac = ((hp.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
+            let idx = if n == 1 {
+                0
+            } else {
+                ((n - 1) as f32 * frac).round() as usize
+            };
+            let pt = pts[idx];
+            let hc = history[idx].handle_count;
+            let delta = hc as i64 - baseline as i64;
+            painter.line_segment(
+                [Pos2::new(pt.x, plot.top()), Pos2::new(pt.x, plot.bottom())],
+                Stroke::new(1.0_f32, p.border_control),
+            );
+            painter.circle_filled(pt, 4.5, p.bg_surface);
+            painter.circle_filled(pt, 3.0, line_col);
+            paint_chart_tooltip(
+                ui,
+                p,
+                pt.x,
+                plot.top(),
+                plot,
+                &format!("点位 #{idx}"),
+                &[(line_col, "句柄数", format!("{hc} (Δ {delta:+})"))],
+            );
+        }
+    }
+}
+
+/// Reusable 4-bucket frame-time distribution histogram (`<8.3 / 8.3–16.7 / 16.7–33.3 / >33.3 ms`).
+/// When `compare_b` is supplied, renders A/B dual percentages per bucket card.
+pub fn draw_frametime_histogram(
+    ui: &mut Ui,
+    p: &MiuixPalette,
+    hist: &FrameTimeHistogram,
+    compare_b: Option<&FrameTimeHistogram>,
+) {
+    const BUCKETS: [(&str, &str); 4] = [
+        ("< 8.3 ms", "> 120 FPS"),
+        ("8.3–16.7 ms", "60–120 FPS"),
+        ("16.7–33.3 ms", "30–60 FPS"),
+        ("> 33.3 ms", "< 30 FPS"),
+    ];
+    let total = hist.total();
+    if total == 0 && compare_b.is_none_or(|b| b.total() == 0) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(120.0), 48.0), Sense::hover());
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "暂无有效帧时间分布数据",
+            regular_font(11.5),
+            p.text_tertiary,
+        );
+        return;
+    }
+
+    let pcts_a = hist.bucket_pcts();
+    let counts_a = [
+        hist.under_8_3_ms,
+        hist.ms_8_3_to_16_7,
+        hist.ms_16_7_to_33_3,
+        hist.over_33_3_ms,
+    ];
+    let pcts_b = compare_b.map(FrameTimeHistogram::bucket_pcts);
+    let counts_b = compare_b.map(|b| {
+        [
+            b.under_8_3_ms,
+            b.ms_8_3_to_16_7,
+            b.ms_16_7_to_33_3,
+            b.over_33_3_ms,
+        ]
+    });
+
+    // 100% stacked summary bar (Session A).
+    let bar_w = ui.available_width().max(120.0);
+    let (bar_rect, bar_resp) = ui.allocate_exact_size(Vec2::new(bar_w, 12.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(bar_rect, CornerRadius::same(6), p.bg_inset);
+    let mut x = bar_rect.left();
+    for (i, &pct) in pcts_a.iter().enumerate() {
+        let seg_w = bar_rect.width() * (pct / 100.0).clamp(0.0, 1.0);
+        if seg_w > 0.5 {
+            let (bar_col, _, _) = histogram_bucket_colors(p, i);
+            let seg = Rect::from_min_max(
+                Pos2::new(x, bar_rect.top()),
+                Pos2::new((x + seg_w).min(bar_rect.right()), bar_rect.bottom()),
+            );
+            painter.rect_filled(seg, CornerRadius::same(if i == 0 || i == 3 { 4 } else { 0 }), bar_col);
+            x += seg_w;
+        }
+    }
+    if let Some(hp) = bar_resp.hover_pos() {
+        if bar_rect.contains(hp) {
+            let rel = ((hp.x - bar_rect.left()) / bar_rect.width().max(1.0) * 100.0).clamp(0.0, 100.0);
+            let mut acc = 0.0_f32;
+            let mut hit = 3usize;
+            for (i, &pct) in pcts_a.iter().enumerate() {
+                acc += pct;
+                if rel <= acc {
+                    hit = i;
+                    break;
+                }
+            }
+            let (bar_col, _, _) = histogram_bucket_colors(p, hit);
+            paint_chart_tooltip(
+                ui,
+                p,
+                hp.x,
+                bar_rect.top(),
+                bar_rect,
+                &format!("{} ({})", BUCKETS[hit].0, BUCKETS[hit].1),
+                &[(bar_col, "占比", format!("{:.1}% · {} 帧", pcts_a[hit], counts_a[hit]))],
+            );
+        }
+    }
+
+    ui.add_space(8.0);
+    let gap = 8.0_f32;
+    let card_w = ((ui.available_width() - gap * 3.0) / 4.0).max(76.0);
+    let card_h = if compare_b.is_some() { 76.0 } else { 62.0 };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for i in 0..4 {
+            let (bar_col, txt_col, soft_bg) = histogram_bucket_colors(p, i);
+            let (crect, cresp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
+            let pt = ui.painter();
+            pt.rect_filled(crect, CornerRadius::same(RADIUS_SMALL), soft_bg);
+            if cresp.hovered() {
+                pt.rect_stroke(
+                    crect,
+                    CornerRadius::same(RADIUS_SMALL),
+                    Stroke::new(1.2_f32, bar_col),
+                    StrokeKind::Inside,
+                );
+            }
+            pt.rect_filled(
+                Rect::from_min_size(crect.min, Vec2::new(crect.width(), 3.0)),
+                CornerRadius::same(2),
+                bar_col,
+            );
+            pt.text(
+                Pos2::new(crect.left() + 8.0, crect.top() + 14.0),
+                Align2::LEFT_CENTER,
+                BUCKETS[i].0,
+                bold_font(10.5),
+                txt_col,
+            );
+            pt.text(
+                Pos2::new(crect.left() + 8.0, crect.top() + 34.0),
+                Align2::LEFT_CENTER,
+                format!("{:.1}%", pcts_a[i]),
+                mono_font(15.0),
+                txt_col,
+            );
+            if let (Some(pb), Some(cb)) = (pcts_b, counts_b) {
+                pt.text(
+                    Pos2::new(crect.left() + 8.0, crect.bottom() - 22.0),
+                    Align2::LEFT_CENTER,
+                    format!("A {} 帧", counts_a[i]),
+                    mono_font(9.5),
+                    txt_col,
+                );
+                pt.text(
+                    Pos2::new(crect.left() + 8.0, crect.bottom() - 10.0),
+                    Align2::LEFT_CENTER,
+                    format!("B {:.1}% ({} 帧)", pb[i], cb[i]),
+                    mono_font(9.5),
+                    p.compare_b_accent,
+                );
+            } else {
+                pt.text(
+                    Pos2::new(crect.left() + 8.0, crect.bottom() - 10.0),
+                    Align2::LEFT_CENTER,
+                    format!("{} · {} 帧", BUCKETS[i].1, counts_a[i]),
+                    regular_font(9.5),
+                    txt_col,
+                );
+            }
+        }
+    });
 }

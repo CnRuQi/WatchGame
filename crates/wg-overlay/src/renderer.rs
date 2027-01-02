@@ -15,14 +15,16 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1BitmapBrush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DASH,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DASH, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, IDWriteTextLayout1,
@@ -43,8 +45,9 @@ use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 use crate::controller::OverlayError;
 use crate::layout::{
-    build_scene_scaled, clamp_font_size_delta, font_role_px, DrawBarGrid, DrawGraph, DrawLabel,
-    FontRole, OverlayScene, RectF, RgbaColor, TextAlign, TextMeasurer,
+    build_scene_scaled, clamp_font_size_delta, effective_font_size_delta, font_role_px, AlertGlow,
+    DrawBarGrid, DrawGraph, DrawLabel, DrawPill, FontRole, OverlayScene, RectF, RgbaColor,
+    TextAlign, TextMeasurer,
 };
 
 const MAX_MEASURE_CACHE_ENTRIES: usize = 512;
@@ -317,9 +320,124 @@ impl FormatKey {
     }
 }
 
+pub const GRAPH_LABEL_BASE_PX: f32 = 8.5;
+
+/// Computed plot bounds and right-aligned Y-axis label slots for a frame-time graph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GraphPlotGeometry {
+    pub plot_l: f32,
+    pub plot_r: f32,
+    pub plot_t: f32,
+    pub plot_b: f32,
+    pub label_col_l: f32,
+    pub label_col_r: f32,
+    pub label_gap: f32,
+    pub show_labels: bool,
+    /// Optional `(rect, text)` slots ordered top-to-bottom (`50ms`, `16.7`, `0ms`).
+    pub marks: [Option<(RectF, &'static str)>; 3],
+}
+
+/// Compute plot bounds and non-overlapping right-column Y-axis label slots for [`DrawGraph`].
+///
+/// When `show_labels` is active, `plot_r` stops at `label_col_l - label_gap` so curves, fills,
+/// reference lines, and spike highlights never cross the scale text column.
+pub fn compute_graph_plot_geometry(
+    rect: RectF,
+    cap_ms: f32,
+    show_labels: bool,
+    scale: f32,
+    measured_label_w: f32,
+    axis_px: f32,
+) -> GraphPlotGeometry {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let pad = 2.0 * s;
+    let plot_l = rect.x + pad;
+    let raw_plot_r = rect.right() - pad;
+    let plot_t = rect.y + pad;
+    let plot_b = rect.bottom() - pad;
+    let plot_h = (plot_b - plot_t).max(1.0);
+    let cap = if cap_ms.is_finite() && cap_ms > 0.0 {
+        cap_ms
+    } else {
+        crate::layout::FRAME_TIME_GRAPH_CAP_MS
+    };
+
+    let eff_axis_px = if axis_px.is_finite() && axis_px > 0.0 {
+        axis_px
+    } else {
+        (GRAPH_LABEL_BASE_PX * s).max(crate::layout::MIN_FONT_PX)
+    };
+    let label_pad_r = 3.0 * s;
+    let label_gap = 4.0 * s;
+    let label_col_w = if measured_label_w.is_finite() && measured_label_w > 0.0 {
+        measured_label_w.max(eff_axis_px * 2.4)
+    } else {
+        (eff_axis_px * 3.0).max(24.0 * s)
+    };
+    let label_col_r = rect.right() - label_pad_r;
+    let label_col_l = label_col_r - label_col_w;
+    let tight_plot_r = label_col_l - label_gap;
+    let min_plot_w = 40.0 * s;
+    let active_labels =
+        show_labels && rect.h >= 30.0 * s && (tight_plot_r - plot_l) >= min_plot_w;
+
+    if !active_labels {
+        return GraphPlotGeometry {
+            plot_l,
+            plot_r: raw_plot_r.max(plot_l + 1.0),
+            plot_t,
+            plot_b,
+            label_col_l: raw_plot_r,
+            label_col_r: raw_plot_r,
+            label_gap: 0.0,
+            show_labels: false,
+            marks: [None, None, None],
+        };
+    }
+
+    let label_pad_y = 1.5 * s;
+    let label_h = (eff_axis_px * 1.15).max(9.0 * s);
+    let min_v_gap = 2.0 * s;
+
+    let top_50 = rect.y + label_pad_y;
+    let top_0 = (rect.bottom() - label_pad_y - label_h).max(top_50);
+    let y_16 = plot_b - (16.67 / cap).clamp(0.0, 1.0) * plot_h;
+    let min_16 = top_50 + label_h + min_v_gap;
+    let max_16 = top_0 - label_h - min_v_gap;
+    let mark_16 = (max_16 >= min_16).then(|| {
+        let top_16 = (y_16 - label_h * 0.5).clamp(min_16, max_16);
+        (RectF::new(label_col_l, top_16, label_col_w, label_h), "16.7")
+    });
+    let mark_0 = (top_0 >= top_50 + label_h + min_v_gap)
+        .then_some((RectF::new(label_col_l, top_0, label_col_w, label_h), "0ms"));
+
+    GraphPlotGeometry {
+        plot_l,
+        plot_r: tight_plot_r,
+        plot_t,
+        plot_b,
+        label_col_l,
+        label_col_r,
+        label_gap,
+        show_labels: true,
+        marks: [
+            Some((RectF::new(label_col_l, top_50, label_col_w, label_h), "50ms")),
+            mark_16,
+            mark_0,
+        ],
+    }
+}
+
 struct FormatSet {
     key: FormatKey,
     slots: [IDWriteTextFormat; FORMAT_SLOT_COUNT],
+    graph_label_fmt: IDWriteTextFormat,
+    graph_axis_px: f32,
+    graph_label_w: f32,
 }
 
 impl FormatSet {
@@ -445,10 +563,84 @@ impl FormatSet {
             .try_into()
             .map_err(|_| OverlayError::DirectWrite("unexpected text format slot count".into()))?;
 
+        let graph_axis_px = (GRAPH_LABEL_BASE_PX * scale.max(0.5)).max(crate::layout::MIN_FONT_PX);
+        let graph_label_fmt = make(
+            mono_family,
+            graph_axis_px,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            TextAlign::Right,
+        )?;
+        let graph_label_w = measure_graph_label_column_width(
+            dwrite,
+            &graph_label_fmt,
+            &["50ms", "16.7", "0ms"],
+            scale,
+            graph_axis_px,
+        );
+
         Ok(Self {
             key: FormatKey::from_params(scale, font_size_delta, requested_family),
             slots,
+            graph_label_fmt,
+            graph_axis_px,
+            graph_label_w,
         })
+    }
+}
+
+fn measure_graph_label_column_width(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    labels: &[&str],
+    scale: f32,
+    axis_px: f32,
+) -> f32 {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let max_w = 256.0_f32;
+    let mut widest = 0.0_f32;
+    for text in labels {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let w = unsafe {
+            let Ok(layout) = dwrite.CreateTextLayout(&utf16, fmt, max_w, 64.0) else {
+                continue;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let advance_w = if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.widthIncludingTrailingWhitespace.max(metrics.width)
+            } else {
+                0.0
+            };
+            let overhang_extra = match layout.GetOverhangMetrics() {
+                Ok(oh) => {
+                    let left_extra = if oh.left.is_finite() {
+                        oh.left.clamp(0.0, 8.0)
+                    } else {
+                        0.0
+                    };
+                    let ink_right = if oh.right.is_finite() {
+                        (max_w + oh.right).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let right_extra = (ink_right - (metrics.left + advance_w)).clamp(0.0, 8.0);
+                    left_extra + right_extra
+                }
+                Err(_) => 0.0,
+            };
+            advance_w + overhang_extra
+        };
+        if w > widest {
+            widest = w;
+        }
+    }
+    if widest > 0.0 {
+        (widest + 1.5 * s).ceil()
+    } else {
+        (axis_px * 3.0).max(24.0 * s)
     }
 }
 
@@ -488,16 +680,28 @@ impl TextMeasurer for DWriteMeasurer<'_> {
         let len = self.utf16_scratch.len() as u32;
 
         let fmt = self.formats.get(role, TextAlign::Left);
+        let max_w = 4096.0_f32;
         let width = unsafe {
             let layout = match self.dwrite.CreateTextLayout(
                 self.utf16_scratch,
                 fmt,
-                4096.0,
+                max_w,
                 256.0,
             ) {
                 Ok(l) => l,
                 Err(_) => return 0.0,
             };
+            // Honor caller-supplied font_size_delta and scale even when they differ from the
+            // cached FormatSet (prevents silent measurement mismatch).
+            if delta_tenths != self.formats.key.font_delta_tenths
+                || scale_pct != self.formats.key.scale_pct
+            {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: len,
+                };
+                let _ = layout.SetFontSize(font_role_px(role, scale, font_size_delta), range);
+            }
             configure_text_layout(
                 &layout,
                 role,
@@ -507,11 +711,29 @@ impl TextMeasurer for DWriteMeasurer<'_> {
                 self.tabular_typo,
             );
             let mut metrics = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut metrics).is_ok() {
+            let advance_w = if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics.widthIncludingTrailingWhitespace.max(metrics.width)
             } else {
                 0.0
-            }
+            };
+            let overhang_extra = match layout.GetOverhangMetrics() {
+                Ok(oh) => {
+                    let left_extra = if oh.left.is_finite() {
+                        oh.left.clamp(0.0, 16.0)
+                    } else {
+                        0.0
+                    };
+                    let ink_right = if oh.right.is_finite() {
+                        (max_w + oh.right).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let right_extra = (ink_right - (metrics.left + advance_w)).clamp(0.0, 16.0);
+                    left_extra + right_extra
+                }
+                Err(_) => 0.0,
+            };
+            advance_w + overhang_extra
         };
 
         if self.cache.len() >= MAX_MEASURE_CACHE_ENTRIES {
@@ -772,6 +994,15 @@ impl OverlayRenderer {
         self.surface.as_ref()
     }
 
+    /// Return the exact plot and scale-label geometry used by `draw_graph` for `graph`.
+    pub fn graph_plot_geometry(&self, graph: &DrawGraph, scale: f32) -> GraphPlotGeometry {
+        let (label_w, axis_px) = match self.formats.as_ref() {
+            Some(fmt) => (fmt.graph_label_w, fmt.graph_axis_px),
+            None => (0.0, (GRAPH_LABEL_BASE_PX * scale.max(0.5)).max(crate::layout::MIN_FONT_PX)),
+        };
+        compute_graph_plot_geometry(graph.rect, graph.cap_ms, graph.show_labels, scale, label_w, axis_px)
+    }
+
     fn ensure_surface(&mut self, width: u32, height: u32) -> Result<(), OverlayError> {
         let target_w = width.max(1);
         let target_h = height.max(1);
@@ -828,7 +1059,7 @@ impl OverlayRenderer {
             } else {
                 1.0
             };
-        let font_delta = clamp_font_size_delta(config.font_size_delta);
+        let font_delta = effective_font_size_delta(config.preset, config.font_size_delta);
         self.ensure_formats(eff_scale, &config.font_family, font_delta)?;
         let Some(formats) = self.formats.as_ref() else {
             return Err(OverlayError::DirectWrite(
@@ -963,18 +1194,19 @@ impl OverlayRenderer {
             rt.BeginDraw();
             rt.Clear(Some(&to_d2d_color(RgbaColor::TRANSPARENT)));
 
+            let plate = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w as f32 - 0.5,
+                    bottom: h as f32 - 0.5,
+                },
+                radiusX: scene.corner_radius,
+                radiusY: scene.corner_radius,
+            };
+
             // Rounded plate: single-layer dark backdrop or layered frosted glass when `bg_blur` is enabled.
             if scene.bg_color.a > 0.005 || scene.border_color.a > 0.005 {
-                let plate = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: 0.5,
-                        top: 0.5,
-                        right: w as f32 - 0.5,
-                        bottom: h as f32 - 0.5,
-                    },
-                    radiusX: scene.corner_radius,
-                    radiusY: scene.corner_radius,
-                };
                 if scene.bg_color.a > 0.005 {
                     brush.SetColor(&to_d2d_color(scene.bg_color));
                     rt.FillRoundedRectangle(&plate, brush);
@@ -992,10 +1224,15 @@ impl OverlayRenderer {
                         );
                     }
                 }
-                if scene.border_color.a > 0.005 && !scene.bg_blur {
+                if scene.border_color.a > 0.005 && !scene.bg_blur && scene.alert_glow.is_none() {
                     brush.SetColor(&to_d2d_color(scene.border_color));
                     rt.DrawRoundedRectangle(&plate, brush, 1.0, None);
                 }
+            }
+
+            // Soft alert border/inner glow (plate mode) or localized soft halo (transparent mode).
+            if let Some(glow) = &scene.alert_glow {
+                draw_alert_glow_backdrop(rt, brush, &plate, glow, w as f32, h as f32, scene.scale);
             }
 
             // Optional accent bar (unused by CompactBar v2, preserved on scene contract).
@@ -1082,7 +1319,18 @@ impl OverlayRenderer {
                 );
             }
 
-            // Labels with tabular figures and configurable shadow / 4-way / 8-way outline
+            // Alert module underlines (drawn beneath labels so strokes stay legible).
+            if let Some(glow) = &scene.alert_glow {
+                draw_alert_underlines(rt, brush, glow);
+            }
+
+            // Solid pill badges (e.g. benchmark `REC 24s`).
+            for pill in &scene.pills {
+                draw_pill(rt, brush, pill);
+            }
+
+            // Labels with tabular figures and configurable shadow / 4-way / 8-way outline.
+            let ultra_transparent = scene.bg_color.a < 0.15;
             for label in &scene.labels {
                 let edge = label.edge_override.unwrap_or(scene.text_edge);
                 draw_text_with_edge(
@@ -1093,8 +1341,11 @@ impl OverlayRenderer {
                     self.tabular_typo.as_ref(),
                     label,
                     edge,
+                    ultra_transparent,
                     scene.scale,
                     scene.font_size_delta,
+                    w,
+                    h,
                     &mut self.utf16_scratch,
                 );
             }
@@ -1391,6 +1642,202 @@ unsafe fn draw_frosted_plate_layers(
     }
 }
 
+fn edge_pad_px(edge: TextEdgeStyle, scale: f32) -> f32 {
+    match edge {
+        TextEdgeStyle::Shadow | TextEdgeStyle::Auto => (1.2 * scale).clamp(1.0, 2.8),
+        TextEdgeStyle::Outline4 => (1.4 * scale).clamp(1.2, 3.0),
+        TextEdgeStyle::Outline8 => (1.8 * scale).clamp(1.5, 3.6),
+    }
+}
+
+unsafe fn draw_alert_glow_backdrop(
+    rt: &ID2D1DCRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    plate: &D2D1_ROUNDED_RECT,
+    glow: &AlertGlow,
+    w: f32,
+    h: f32,
+    scale: f32,
+) {
+    if !glow.is_transparent_mode {
+        // Plate mode: crisp outer border + subtle inner halo + top fading indicator bar.
+        if w > 4.0 && h > 4.0 {
+            let inner = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: plate.rect.left + 1.5,
+                    top: plate.rect.top + 1.5,
+                    right: plate.rect.right - 1.5,
+                    bottom: plate.rect.bottom - 1.5,
+                },
+                radiusX: (plate.radiusX - 1.5).max(0.0),
+                radiusY: (plate.radiusY - 1.5).max(0.0),
+            };
+            brush.SetColor(&to_d2d_color(glow.color.with_alpha(0.18)));
+            rt.DrawRoundedRectangle(&inner, brush, 1.5, None);
+        }
+        brush.SetColor(&to_d2d_color(glow.border_color));
+        rt.DrawRoundedRectangle(plate, brush, 1.0, None);
+
+        let bar_h = (2.0 * scale).clamp(1.5, 3.5);
+        let top_rect = D2D_RECT_F {
+            left: plate.rect.left + plate.radiusX.max(2.0),
+            top: plate.rect.top,
+            right: (plate.rect.right - plate.radiusX.max(2.0)).max(plate.rect.left + 4.0),
+            bottom: (plate.rect.top + bar_h).min(plate.rect.bottom),
+        };
+        if top_rect.right > top_rect.left + 1.0 {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: to_d2d_color(glow.color.with_alpha(0.0)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.5,
+                    color: to_d2d_color(glow.color.with_alpha(0.65)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: to_d2d_color(glow.color.with_alpha(0.0)),
+                },
+            ];
+            if let Ok(coll) =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F {
+                        x: top_rect.left,
+                        y: top_rect.top,
+                    },
+                    endPoint: D2D_POINT_2F {
+                        x: top_rect.right,
+                        y: top_rect.top,
+                    },
+                };
+                if let Ok(grad) = rt.CreateLinearGradientBrush(&props, None, &coll) {
+                    rt.FillRectangle(&top_rect, &grad);
+                }
+            }
+        }
+    } else {
+        // Pure transparent mode: seamless radial soft halo behind each flagged module (no hard box edges).
+        let halo_col = RgbaColor::from_u8([127, 29, 29, 97]); // #7F1D1D @ 38%
+        let pad_x = 12.0 * scale;
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_d2d_color(halo_col.with_alpha(0.32)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.55,
+                color: to_d2d_color(halo_col.with_alpha(0.14)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_d2d_color(halo_col.with_alpha(0.0)),
+            },
+        ];
+        if let Ok(coll) =
+            rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        {
+            for ul in &glow.underlines {
+                let cx = ul.rect.x + ul.rect.w * 0.5;
+                let cy = (ul.rect.y - 10.0 * scale).clamp(0.0, h);
+                let rx = (ul.rect.w * 0.5 + pad_x).max(12.0 * scale);
+                let ry = (15.0 * scale).min(h * 0.5).max(6.0 * scale);
+                let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: D2D_POINT_2F { x: cx, y: cy },
+                    gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                    radiusX: rx,
+                    radiusY: ry,
+                };
+                if let Ok(grad) = rt.CreateRadialGradientBrush(&props, None, &coll) {
+                    let ellipse = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: rx,
+                        radiusY: ry,
+                    };
+                    rt.FillEllipse(&ellipse, &grad);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn draw_alert_underlines(
+    rt: &ID2D1DCRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    glow: &AlertGlow,
+) {
+    for ul in &glow.underlines {
+        if ul.rect.w <= 1.0 || ul.rect.h <= 0.5 {
+            continue;
+        }
+        let rad = ul.rect.h * 0.5;
+        if let Some(bg) = ul.backing {
+            let back_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: ul.rect.x - 0.5,
+                    top: ul.rect.y - 0.5,
+                    right: ul.rect.right() + 0.5,
+                    bottom: ul.rect.bottom() + 0.5,
+                },
+                radiusX: rad + 0.5,
+                radiusY: rad + 0.5,
+            };
+            brush.SetColor(&to_d2d_color(bg));
+            rt.FillRoundedRectangle(&back_rr, brush);
+        }
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(ul.rect),
+            radiusX: rad,
+            radiusY: rad,
+        };
+        brush.SetColor(&to_d2d_color(ul.color));
+        rt.FillRoundedRectangle(&rr, brush);
+    }
+}
+
+unsafe fn draw_pill(rt: &ID2D1DCRenderTarget, brush: &ID2D1SolidColorBrush, pill: &DrawPill) {
+    let rr = D2D1_ROUNDED_RECT {
+        rect: to_d2d_rect(pill.rect),
+        radiusX: pill.radius,
+        radiusY: pill.radius,
+    };
+    if let Some(shadow) = pill.outer_shadow {
+        let outer = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: (pill.rect.x - 0.5).max(0.5),
+                top: (pill.rect.y - 0.5).max(0.5),
+                right: pill.rect.right() + 0.5,
+                bottom: pill.rect.bottom() + 0.5,
+            },
+            radiusX: pill.radius + 0.5,
+            radiusY: pill.radius + 0.5,
+        };
+        brush.SetColor(&to_d2d_color(shadow));
+        rt.DrawRoundedRectangle(&outer, brush, 1.0, None);
+    }
+    if pill.fill.a > 0.005 {
+        brush.SetColor(&to_d2d_color(pill.fill));
+        rt.FillRoundedRectangle(&rr, brush);
+    }
+    if pill.stroke.a > 0.005 {
+        brush.SetColor(&to_d2d_color(pill.stroke));
+        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+    }
+    if let Some((cx, cy, r, col)) = pill.dot {
+        if col.a > 0.005 && r > 0.2 {
+            let ellipse = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            brush.SetColor(&to_d2d_color(col));
+            rt.FillEllipse(&ellipse, brush);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_text_with_edge(
     dwrite: &IDWriteFactory,
@@ -1400,8 +1847,11 @@ unsafe fn draw_text_with_edge(
     tabular_typo: Option<&IDWriteTypography>,
     label: &DrawLabel,
     edge: TextEdgeStyle,
+    ultra_transparent: bool,
     scale: f32,
     font_size_delta: f32,
+    surface_w: u32,
+    surface_h: u32,
     utf16_buf: &mut Vec<u16>,
 ) {
     if label.text.is_empty() || label.rect.w <= 0.5 || label.rect.h <= 0.5 {
@@ -1417,6 +1867,16 @@ unsafe fn draw_text_with_edge(
     let y = label.rect.y.round();
     let w = label.rect.w.max(1.0);
     let h = label.rect.h.max(1.0);
+
+    // Keep text aligned inside `(x, y, w, h)` while expanding the clip region by outline width
+    // so Outline4/Outline8/Shadow strokes and slight glyph overhangs are never hard-clipped.
+    let pad = edge_pad_px(edge, scale);
+    let clip_rect = D2D_RECT_F {
+        left: (x - pad).max(0.0),
+        top: (y - pad).max(0.0),
+        right: (x + w + pad).min(surface_w as f32),
+        bottom: (y + h + pad).min(surface_h as f32),
+    };
 
     // Build a TextLayout when tabular figures or character spacing apply.
     let layout: Option<IDWriteTextLayout> =
@@ -1438,7 +1898,7 @@ unsafe fn draw_text_with_edge(
                 D2D_POINT_2F { x: x + dx, y: y + dy },
                 tl,
                 brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
         } else {
             let r = D2D_RECT_F {
@@ -1452,11 +1912,13 @@ unsafe fn draw_text_with_edge(
                 fmt,
                 &r,
                 brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
                 Default::default(),
             );
         }
     };
+
+    rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
 
     if label.color.a > 0.05 {
         match edge {
@@ -1465,18 +1927,28 @@ unsafe fn draw_text_with_edge(
                 draw_at(off, off, RgbaColor { r: 0.0, g: 0.0, b: 0.0, a: 0.85 });
             }
             TextEdgeStyle::Outline4 => {
-                let t = (1.0 * scale).clamp(1.0, 2.5);
-                let ink = RgbaColor { r: 0.0, g: 0.0, b: 0.0, a: 0.92 };
+                let t = (1.05 * scale).clamp(1.0, 2.5);
+                let ink = RgbaColor::from_u8([8, 10, 16, 240]); // deep navy-black rgba(8,10,16,0.94)
                 draw_at(-t, 0.0, ink);
                 draw_at(t, 0.0, ink);
                 draw_at(0.0, -t, ink);
                 draw_at(0.0, t, ink);
             }
             TextEdgeStyle::Outline8 => {
-                let t = (1.2 * scale).clamp(1.0, 2.8);
+                let (t, ink_card, ink_diag) = if ultra_transparent {
+                    (
+                        (1.15 * scale).clamp(1.0, 2.4),
+                        RgbaColor::from_u8([8, 10, 16, 245]), // rgba(8,10,16,0.96)
+                        RgbaColor::from_u8([8, 10, 16, 224]), // rgba(8,10,16,0.88)
+                    )
+                } else {
+                    (
+                        (1.2 * scale).clamp(1.0, 2.8),
+                        RgbaColor::from_u8([8, 10, 16, 235]), // rgba(8,10,16,0.92)
+                        RgbaColor::from_u8([8, 10, 16, 204]), // rgba(8,10,16,0.80)
+                    )
+                };
                 let d = t * 0.7;
-                let ink_card = RgbaColor { r: 0.0, g: 0.0, b: 0.0, a: 0.92 };
-                let ink_diag = RgbaColor { r: 0.0, g: 0.0, b: 0.0, a: 0.80 };
                 draw_at(-d, -d, ink_diag);
                 draw_at(d, -d, ink_diag);
                 draw_at(-d, d, ink_diag);
@@ -1490,6 +1962,7 @@ unsafe fn draw_text_with_edge(
     }
 
     draw_at(0.0, 0.0, label.color);
+    rt.PopAxisAlignedClip();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1517,14 +1990,21 @@ unsafe fn draw_graph(
     brush.SetColor(&to_d2d_color(graph.bg_color));
     rt.FillRoundedRectangle(&bg_rr, brush);
 
-    let pad = 2.0 * scale;
-    let plot_l = r.x + pad;
-    let plot_r = r.right() - pad;
-    let plot_t = r.y + pad;
-    let plot_b = r.bottom() - pad;
+    let cap = graph.cap_ms.max(1.0);
+    let geom = compute_graph_plot_geometry(
+        r,
+        cap,
+        graph.show_labels,
+        scale,
+        formats.graph_label_w,
+        formats.graph_axis_px,
+    );
+    let plot_l = geom.plot_l;
+    let plot_r = geom.plot_r;
+    let plot_t = geom.plot_t;
+    let plot_b = geom.plot_b;
     let plot_w = (plot_r - plot_l).max(1.0);
     let plot_h = (plot_b - plot_t).max(1.0);
-    let cap = graph.cap_ms.max(1.0);
 
     // Reference lines: 16.67ms (60Hz green dashed) and optional 33.33ms (30Hz yellow dashed).
     if let Some(warn_ms) = graph.warn_line_ms {
@@ -1567,8 +2047,13 @@ unsafe fn draw_graph(
         let step_x = plot_w / (n - 1) as f32;
         let sample_pt = |idx: usize, val: f32| -> D2D_POINT_2F {
             let ratio = val.clamp(0.0, cap) / cap;
+            let x = if idx + 1 == n {
+                plot_r
+            } else {
+                plot_l + idx as f32 * step_x
+            };
             D2D_POINT_2F {
-                x: plot_l + idx as f32 * step_x,
+                x,
                 y: plot_b - ratio * plot_h,
             }
         };
@@ -1636,27 +2121,15 @@ unsafe fn draw_graph(
         }
     }
 
-    // Optional right-aligned scale labels on larger graphs (DetailedCard / FullMonitor).
-    if graph.show_labels && r.h >= 30.0 * scale {
-        let fmt = formats.get(FontRole::Label, TextAlign::Right);
-        let label_w = 34.0 * scale;
-        let label_h = 11.0 * scale;
-        let label_x = plot_r - label_w - 1.5 * scale;
-        let scale_marks: &[(f32, &str)] = &[
-            (plot_t - 1.0 * scale, "50ms"),
-            (plot_b - (16.67 / cap) * plot_h - label_h * 0.5, "16.7"),
-            (plot_b - label_h, "0ms"),
-        ];
-        brush.SetColor(&to_d2d_color(graph.title_color.with_alpha(0.75)));
-        for &(my, txt) in scale_marks {
+    // Optional right-aligned scale labels in their own reserved column to the right of `plot_r`.
+    if geom.show_labels {
+        let fmt = &formats.graph_label_fmt;
+        brush.SetColor(&to_d2d_color(graph.title_color.with_alpha(0.80)));
+        for mark in geom.marks.into_iter().flatten() {
+            let (rect, txt) = mark;
             utf16_buf.clear();
             utf16_buf.extend(txt.encode_utf16());
-            let mr = D2D_RECT_F {
-                left: label_x,
-                top: my.clamp(plot_t - 1.0 * scale, plot_b - label_h),
-                right: plot_r - 1.5 * scale,
-                bottom: (my + label_h).clamp(plot_t + label_h, plot_b + 1.0 * scale),
-            };
+            let mr = to_d2d_rect(rect);
             rt.DrawText(
                 utf16_buf,
                 fmt,

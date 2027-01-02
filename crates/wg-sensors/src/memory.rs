@@ -1,5 +1,5 @@
 use std::mem::size_of;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wg_core::model::{MemoryMetrics, MetricsSnapshot, PowerMode};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -9,12 +9,22 @@ use crate::engine::MetricSource;
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
 /// Zero-handle collector backed by `GlobalMemoryStatusEx`.
-#[derive(Debug, Default)]
-pub struct MemoryCollector;
+#[derive(Debug)]
+pub struct MemoryCollector {
+    idle_sleep_enabled: bool,
+}
+
+impl Default for MemoryCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl MemoryCollector {
     pub fn new() -> Self {
-        Self
+        Self {
+            idle_sleep_enabled: true,
+        }
     }
 
     pub fn sample(&self) -> MemoryMetrics {
@@ -57,12 +67,24 @@ impl MetricSource for MemoryCollector {
         "memory"
     }
 
-    fn min_interval(&self, mode: PowerMode) -> Option<std::time::Duration> {
-        let _ = mode;
-        Some(std::time::Duration::ZERO)
+    fn min_interval(&self, mode: PowerMode) -> Option<Duration> {
+        match mode {
+            PowerMode::DesktopVisible | PowerMode::InGameOverlay => Some(Duration::ZERO),
+            PowerMode::TrayIdle => {
+                if self.idle_sleep_enabled {
+                    None
+                } else {
+                    Some(Duration::ZERO)
+                }
+            }
+        }
     }
 
     fn refresh(&mut self, _now: Instant, _mode: PowerMode, snapshot: &mut MetricsSnapshot) {
         snapshot.memory = self.sample();
+    }
+
+    fn update_intervals(&mut self, _slow_interval: Duration, idle_sleep_enabled: bool) {
+        self.idle_sleep_enabled = idle_sleep_enabled;
     }
 }

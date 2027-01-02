@@ -17,13 +17,15 @@ pub use cpu::{
     CpuCollector, CpuTimeSample, CpuTopology, PhysicalCoreInfo, ProcInstance,
 };
 pub use diagnostics::{SelfDiagnosticsCollector, DIAG_HISTORY_CAP};
-pub use disk::{DiskCollector, DiskIoSample};
+pub use disk::{parse_physical_disk_instance, DiskCollector, DiskIoSample, PhysicalDiskKey};
 pub use engine::{
     timer_wait_mode, MetricSource, SensorEngine, SensorEngineConfig, TimerWaitMode,
 };
 pub use gpu::{
-    build_gpu_metrics_from_raw, detect_gpu_vendor, filter_real_gpus, filter_real_gpus_with_limit,
-    is_virtual_gpu, GpuCollector, GpuProvider, NvapiProvider, NvmlProvider, RawGpuAdapter,
+    aggregate_gpu_engine_utilization, build_gpu_metrics_from_raw, detect_gpu_vendor,
+    filter_real_gpus, filter_real_gpus_with_limit, is_nvapi_tach_unsupported, is_virtual_gpu,
+    parse_gpu_engine_instance, GpuCollector, GpuProvider, NvapiProvider, NvmlProvider,
+    RawGpuAdapter,
 };
 pub use memory::MemoryCollector;
 pub use mouse::MouseRateTracker;
@@ -508,7 +510,7 @@ mod tests {
         disk.refresh(Instant::now(), PowerMode::DesktopVisible, &mut snap);
         assert!(snap.disks.is_empty(), "stale disks must be cleared");
 
-        // Re-enable scan and verify min_interval & safe_storage_mode update.
+        // Re-enable scan and verify fast IO min_interval & safe_storage_mode update.
         let enabled_cfg = wg_core::config::SensorConfig {
             disable_drive_scan: false,
             safe_storage_mode: false,
@@ -518,8 +520,13 @@ mod tests {
         disk.apply_sensor_config(&enabled_cfg);
         assert_eq!(
             disk.min_interval(PowerMode::DesktopVisible),
-            Some(Duration::from_secs(15))
+            Some(Duration::from_secs(1))
         );
+        assert_eq!(
+            disk.min_interval(PowerMode::InGameOverlay),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(disk.min_interval(PowerMode::TrayIdle), None);
         assert!(!disk.sensor_config().safe_storage_mode);
 
         // Hot-disable again to ensure no handle lingers.
@@ -709,5 +716,293 @@ mod tests {
         assert_eq!(engine.latest().weather, None);
 
         engine.stop();
+    }
+
+    #[test]
+    fn physical_disk_instance_parser_handles_multi_volume_and_total() {
+        assert_eq!(parse_physical_disk_instance("_Total"), None);
+        assert_eq!(parse_physical_disk_instance("_total"), None);
+        assert_eq!(parse_physical_disk_instance(""), None);
+        assert_eq!(
+            parse_physical_disk_instance("0 c: d:"),
+            Some(PhysicalDiskKey {
+                disk_index: Some(0),
+                drive_letters: vec!['C', 'D'],
+            })
+        );
+        assert_eq!(
+            parse_physical_disk_instance("1 g:"),
+            Some(PhysicalDiskKey {
+                disk_index: Some(1),
+                drive_letters: vec!['G'],
+            })
+        );
+        assert_eq!(
+            parse_physical_disk_instance("2 m: p:"),
+            Some(PhysicalDiskKey {
+                disk_index: Some(2),
+                drive_letters: vec!['M', 'P'],
+            })
+        );
+        assert_eq!(
+            parse_physical_disk_instance("3"),
+            Some(PhysicalDiskKey {
+                disk_index: Some(3),
+                drive_letters: vec![],
+            })
+        );
+        assert_eq!(
+            parse_physical_disk_instance("c:"),
+            Some(PhysicalDiskKey {
+                disk_index: None,
+                drive_letters: vec!['C'],
+            })
+        );
+    }
+
+    #[test]
+    fn gpu_collector_lazy_load_does_not_map_nvml_or_nvapi_in_new() {
+        fn module_handle(name: &std::ffi::CStr) -> usize {
+            let Ok(kernel32) = (unsafe { libloading::Library::new("kernel32.dll") }) else {
+                return 0;
+            };
+            type GetModuleHandleAFn = unsafe extern "system" fn(*const std::ffi::c_char) -> usize;
+            let Ok(get_mod) =
+                (unsafe { kernel32.get::<GetModuleHandleAFn>(b"GetModuleHandleA\0") })
+            else {
+                return 0;
+            };
+            unsafe { get_mod(name.as_ptr()) }
+        }
+
+        if std::env::var_os("WG_TEST_LAZY_GPU_CHILD").is_some() {
+            assert_eq!(
+                module_handle(c"nvml.dll"),
+                0,
+                "nvml.dll must not be loaded before GpuCollector::new"
+            );
+            assert_eq!(
+                module_handle(c"nvapi64.dll"),
+                0,
+                "nvapi64.dll must not be loaded before GpuCollector::new"
+            );
+
+            let mut collector = GpuCollector::new_with_sensor_config(
+                wg_core::config::GameDetectionConfig::default(),
+                true,
+                wg_core::config::SensorConfig::default(),
+            );
+            assert!(collector.loaded_providers().is_empty());
+            assert_eq!(
+                module_handle(c"nvml.dll"),
+                0,
+                "nvml.dll must not be loaded by GpuCollector::new"
+            );
+            assert_eq!(
+                module_handle(c"nvapi64.dll"),
+                0,
+                "nvapi64.dll must not be loaded by GpuCollector::new"
+            );
+
+            let gpus = collector.sample();
+            assert!(!gpus.is_empty());
+            assert_d3d_modules_not_loaded();
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let output = std::process::Command::new(exe)
+            .env("WG_TEST_LAZY_GPU_CHILD", "1")
+            .args([
+                "--exact",
+                "tests::gpu_collector_lazy_load_does_not_map_nvml_or_nvapi_in_new",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn lazy gpu child test");
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn tray_idle_all_sources_return_none_and_wake_immediately() {
+        let mut cpu = CpuCollector::new();
+        let mut gpu = GpuCollector::new(wg_core::config::GameDetectionConfig::default(), true);
+        let mut mem = MemoryCollector::new();
+        let mut net = NetworkCollector::new();
+        let mut disk = DiskCollector::new(Duration::from_secs(15), true);
+        let mut diag = SelfDiagnosticsCollector::new();
+
+        assert_eq!(cpu.min_interval(PowerMode::TrayIdle), None);
+        assert_eq!(gpu.min_interval(PowerMode::TrayIdle), None);
+        assert_eq!(mem.min_interval(PowerMode::TrayIdle), None);
+        assert_eq!(net.min_interval(PowerMode::TrayIdle), None);
+        assert_eq!(disk.min_interval(PowerMode::TrayIdle), None);
+        assert_eq!(diag.min_interval(PowerMode::TrayIdle), None);
+
+        // When idle_sleep_enabled=false, every source remains active in TrayIdle.
+        cpu.update_intervals(Duration::from_secs(15), false);
+        gpu.update_intervals(Duration::from_secs(15), false);
+        mem.update_intervals(Duration::from_secs(15), false);
+        net.update_intervals(Duration::from_secs(15), false);
+        disk.update_intervals(Duration::from_secs(15), false);
+        diag.update_intervals(Duration::from_secs(15), false);
+
+        assert!(cpu.min_interval(PowerMode::TrayIdle).is_some());
+        assert!(gpu.min_interval(PowerMode::TrayIdle).is_some());
+        assert!(mem.min_interval(PowerMode::TrayIdle).is_some());
+        assert!(net.min_interval(PowerMode::TrayIdle).is_some());
+        assert!(disk.min_interval(PowerMode::TrayIdle).is_some());
+        assert!(diag.min_interval(PowerMode::TrayIdle).is_some());
+
+        // Scheduler integration: TrayIdle parks with 0 polls, leaving TrayIdle refreshes at once.
+        struct WakeSpySource {
+            hits: Arc<AtomicUsize>,
+        }
+        impl MetricSource for WakeSpySource {
+            fn name(&self) -> &'static str {
+                "wake_spy"
+            }
+            fn min_interval(&self, mode: PowerMode) -> Option<Duration> {
+                match mode {
+                    PowerMode::TrayIdle => None,
+                    _ => Some(Duration::from_secs(60)),
+                }
+            }
+            fn refresh(&mut self, _now: Instant, _mode: PowerMode, _snap: &mut MetricsSnapshot) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let cfg = SensorEngineConfig {
+            sample_interval: Duration::from_secs(60),
+            slow_sensor_interval: Duration::from_secs(60),
+            idle_sleep_enabled: true,
+            ..Default::default()
+        };
+        let mut engine = SensorEngine::with_sources(
+            cfg,
+            vec![Box::new(WakeSpySource {
+                hits: Arc::clone(&hits),
+            })],
+        );
+        engine.set_power_mode(PowerMode::TrayIdle);
+        engine.start().expect("start engine");
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "must sleep in TrayIdle");
+
+        engine.set_power_mode(PowerMode::DesktopVisible);
+        let start = Instant::now();
+        while hits.load(Ordering::Relaxed) < 1 && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "leaving TrayIdle must reset next_due and wake immediately"
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn enter_deep_idle_10_rounds_no_handle_growth_and_cooldown() {
+        let mut engine = SensorEngine::new(SensorEngineConfig::default());
+        // Warm up once so PDH/NVML/NVAPI/physical drives initialize before baseline.
+        let _ = engine.poll_once_sync();
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = engine.poll_once_sync();
+        engine.set_power_mode(PowerMode::TrayIdle);
+        engine.start().expect("start engine");
+
+        // Warm one sleep/wake cycle so OS one-time caches settle before baseline measurement.
+        let first_trim = engine.enter_deep_idle();
+        assert!(first_trim, "first enter_deep_idle should trim working set");
+        let second_trim = engine.enter_deep_idle();
+        assert!(
+            !second_trim,
+            "immediate repeat enter_deep_idle must hit 30s cooldown"
+        );
+        engine.set_power_mode(PowerMode::DesktopVisible);
+        let _ = engine.poll_once_sync();
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = engine.poll_once_sync();
+
+        let before = current_process_handle_count();
+        for _ in 0..10 {
+            engine.set_power_mode(PowerMode::TrayIdle);
+            let _ = engine.enter_deep_idle();
+            engine.set_power_mode(PowerMode::DesktopVisible);
+            let _ = engine.poll_once_sync();
+        }
+        // Wait for the background scheduler thread to settle after the final wake (recreating
+        // HighResTimer after enter_deep_idle released it), matching the warmup sequence above.
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = engine.poll_once_sync();
+        let after = current_process_handle_count();
+        let delta = after as i64 - before as i64;
+        println!("enter_deep_idle 10 rounds: before={before}, after={after}, delta={delta}");
+        assert!(
+            after <= before && after + 2 >= before,
+            "expected no handle growth or unexpected drop across 10 deep-idle/wake rounds (before={before}, after={after}, delta={delta})"
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn update_benchmark_and_alerts_early_return_when_unchanged() {
+        let engine = SensorEngine::new(SensorEngineConfig::default());
+        let snap_handle = engine.snapshot();
+
+        let ptr_before = Arc::as_ptr(&snap_handle.load_full());
+        engine.update_benchmark(wg_core::model::BenchmarkStatus::default());
+        engine.update_alerts(wg_core::model::AlertState::default());
+        let ptr_after_noop = Arc::as_ptr(&snap_handle.load_full());
+        assert_eq!(
+            ptr_before, ptr_after_noop,
+            "unchanged benchmark/alerts must not allocate or swap snapshot"
+        );
+
+        let bench = wg_core::model::BenchmarkStatus {
+            active: true,
+            target_exe: Some("Game.exe".into()),
+            elapsed_secs: 12.5,
+            remaining_secs: Some(47.5),
+            frame_count: 1500,
+            last_result: None,
+        };
+        engine.update_benchmark(bench.clone());
+        let ptr_after_bench = Arc::as_ptr(&snap_handle.load_full());
+        assert_ne!(ptr_after_noop, ptr_after_bench);
+        assert_eq!(engine.latest().benchmark, bench);
+
+        engine.update_benchmark(bench);
+        assert_eq!(
+            Arc::as_ptr(&snap_handle.load_full()),
+            ptr_after_bench,
+            "identical benchmark status must early-return"
+        );
+
+        let alerts = wg_core::model::AlertState {
+            cpu_overheat: true,
+            gpu_overheat: false,
+            low_fps: false,
+            summary: "CPU 92C".into(),
+        };
+        engine.update_alerts(alerts.clone());
+        let ptr_after_alerts = Arc::as_ptr(&snap_handle.load_full());
+        assert_ne!(ptr_after_bench, ptr_after_alerts);
+        assert_eq!(engine.latest().alerts, alerts);
+
+        engine.update_alerts(alerts);
+        assert_eq!(
+            Arc::as_ptr(&snap_handle.load_full()),
+            ptr_after_alerts,
+            "identical alerts must early-return"
+        );
     }
 }

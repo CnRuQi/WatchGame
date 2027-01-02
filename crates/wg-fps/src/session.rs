@@ -33,8 +33,9 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForMultipleObjects, INFINITE, PROCESS_NAME_WIN32,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    GWL_STYLE,
 };
 
 use crate::tracker::{current_qpc_ns, FpsTracker, SessionStatsAccumulator};
@@ -46,10 +47,10 @@ const PRESENT_MATCH_WINDOW_NS: u64 = 2_000_000_000;
 const PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Minimum FPS required for heuristic foreground 3D auto-detection.
-pub const HEURISTIC_MIN_FPS: f32 = 10.0;
+pub const HEURISTIC_MIN_FPS: f32 = 20.0;
 
 /// Minimum accumulated frames required for heuristic foreground 3D auto-detection.
-pub const HEURISTIC_MIN_SAMPLES: u64 = 15;
+pub const HEURISTIC_MIN_SAMPLES: u64 = 45;
 
 /// Allowed brief frame dropout before resetting heuristic enter debounce.
 pub const HEURISTIC_RESET_GAP: Duration = Duration::from_secs(1);
@@ -58,7 +59,25 @@ pub const HEURISTIC_RESET_GAP: Duration = Duration::from_secs(1);
 pub const HEURISTIC_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Window-to-monitor area coverage threshold considered full-screen/borderless 3D evidence.
-pub const HEURISTIC_COVERAGE_THRESHOLD: f32 = 0.90;
+pub const HEURISTIC_COVERAGE_THRESHOLD: f32 = 0.97;
+
+/// Mask matching a full title-bar window style (`WS_CAPTION = WS_BORDER | WS_DLGFRAME`).
+pub const WS_CAPTION_MASK: u32 = 0x00C0_0000;
+
+/// Pure predicate returning `true` when `style` contains `WS_CAPTION` and the window is maximized.
+pub fn is_maximized_captioned_style(style: u32, is_zoomed: bool) -> bool {
+    is_zoomed && (style & WS_CAPTION_MASK) == WS_CAPTION_MASK
+}
+
+/// Return `true` when `hwnd` is a maximized normal desktop window carrying a `WS_CAPTION` bar.
+pub fn is_maximized_captioned_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let is_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    is_maximized_captioned_style(style, is_zoomed)
+}
 
 /// Minimum recent present frames required to treat a generic JVM process (`javaw.exe` / `java.exe`)
 /// as a game when its window title does not match known Minecraft/LWJGL keywords.
@@ -639,6 +658,7 @@ pub struct HeuristicCandidate {
     pub present_mode: PresentMode,
     pub allows_tearing: bool,
     pub monitor_coverage: f32,
+    pub is_maximized_captioned: bool,
 }
 
 /// Return `true` when at least one strong 3D game signal is satisfied.
@@ -649,9 +669,35 @@ pub fn has_strong_3d_evidence(
     monitor_coverage: f32,
     config: &GameDetectionConfig,
 ) -> bool {
+    has_strong_3d_evidence_with_window(
+        present_mode,
+        allows_tearing,
+        exe_path,
+        monitor_coverage,
+        false,
+        config,
+    )
+}
+
+/// Return `true` when at least one strong 3D game signal is satisfied, excluding maximized
+/// desktop windows with `WS_CAPTION` from counting as fullscreen coverage evidence.
+pub fn has_strong_3d_evidence_with_window(
+    present_mode: PresentMode,
+    allows_tearing: bool,
+    exe_path: Option<&str>,
+    monitor_coverage: f32,
+    is_maximized_captioned: bool,
+    config: &GameDetectionConfig,
+) -> bool {
+    let is_game_lib = exe_path.is_some_and(|p| config.is_game_library_path(p));
+    if is_game_lib {
+        return true;
+    }
+    if is_maximized_captioned {
+        return false;
+    }
     present_mode.is_hardware()
         || allows_tearing
-        || exe_path.is_some_and(|p| config.is_game_library_path(p))
         || monitor_coverage >= HEURISTIC_COVERAGE_THRESHOLD
 }
 
@@ -709,13 +755,24 @@ impl HeuristicAutoDetectState {
             return None;
         }
 
-        let meets_evidence = cand.fps >= HEURISTIC_MIN_FPS
+        let is_game_lib = cand
+            .exe_path
+            .as_deref()
+            .is_some_and(|p| config.is_game_library_path(p));
+        if cand.is_maximized_captioned && !is_game_lib {
+            self.reset_pending();
+            return None;
+        }
+
+        let meets_evidence = cand.fps.is_finite()
+            && cand.fps >= HEURISTIC_MIN_FPS
             && cand.sample_count >= HEURISTIC_MIN_SAMPLES
-            && has_strong_3d_evidence(
+            && has_strong_3d_evidence_with_window(
                 cand.present_mode,
                 cand.allows_tearing,
                 cand.exe_path.as_deref(),
                 cand.monitor_coverage,
+                cand.is_maximized_captioned,
                 config,
             );
 
@@ -1256,6 +1313,7 @@ pub fn scan_for_foreground_heuristic(
     };
 
     let coverage = window_monitor_coverage(hwnd);
+    let is_maximized_captioned = is_maximized_captioned_window(hwnd);
     let candidate = HeuristicCandidate {
         pid: present_info.pid,
         exe_name: exe_name.clone(),
@@ -1265,6 +1323,7 @@ pub fn scan_for_foreground_heuristic(
         present_mode: present_info.present_mode,
         allows_tearing: present_info.allows_tearing,
         monitor_coverage: coverage,
+        is_maximized_captioned,
     };
 
     let ready_pid = state.evaluate_candidate(Some(&candidate), self_pid, config, now)?;

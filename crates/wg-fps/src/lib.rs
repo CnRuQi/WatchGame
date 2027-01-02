@@ -4,7 +4,7 @@ pub mod tracker;
 
 pub use etw::{
     classify_etw_event, decode_event_userdata, is_hresult_failed, is_visible_present_stop,
-    stop_orphan_etw_session, DecodedEventUserData, EtwEventKind, EtwFpsEngine, EtwHealthStats,
+    effective_etw_session_name, stop_orphan_etw_session, DecodedEventUserData, EtwEventKind, EtwFpsEngine, EtwHealthStats,
     EtwProviderSpec, EtwSessionGuard, EventIdFilter, PresentPairingState, TracePropertiesBuffer,
     D3D9_PROVIDER_GUID, D3DPRESENT_DONOTFLIP, D3DPRESENT_DONOTWAIT, D3DPRESENT_FLIPRESTART,
     D3DPRESENT_FORCEIMMEDIATE, DEFAULT_ETW_PROVIDERS, DWM_CORE_PROVIDER_GUID,
@@ -13,7 +13,8 @@ pub use etw::{
     DXGI_STATUS_NO_DESKTOP_ACCESS, DXGI_STATUS_OCCLUDED, DXGKRNL_PROVIDER_GUID,
     D3DKMT_PRESENT_FLIP, D3DKMT_PRESENT_FLIP_DO_NOT_FLIP,
     D3DKMT_PRESENT_PRESENT_HISTORY_TOKEN_ONLY, ETW_BUFFER_SIZE_KB, ETW_FLUSH_TIMER_MS,
-    ETW_LOG_FILE_MODE, ETW_MAX_BUFFERS, ETW_MIN_BUFFERS, ETW_PROCESS_TRACE_MODE, ETW_SESSION_NAME,
+    ETW_IDLE_FLUSH_TIMER_MS, ETW_LOG_FILE_MODE, ETW_MAX_BUFFERS, ETW_MIN_BUFFERS,
+    ETW_PROCESS_TRACE_MODE, ETW_SESSION_NAME,
     EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_HEADER_FLAG_64_BIT_HEADER,
     EVENT_ID_D3D9_PRESENT_START, EVENT_ID_D3D9_PRESENT_STOP, EVENT_ID_DWM_DXGI_PRESENT_SUCCEEDED,
     EVENT_ID_DWM_OVERLAY_PRESENT_START, EVENT_ID_DWM_PRESENT, EVENT_ID_DWM_SCHEDULE_PRESENT_START,
@@ -28,20 +29,25 @@ pub use etw::{
     MAX_EVENT_IDS, PROCESS_TRACE_MODE_RAW_TIMESTAMP, S_PRESENT_OCCLUDED, WIN32K_PROVIDER_GUID,
 };
 pub use session::{
-    enumerate_pids, find_child_pids, has_strong_3d_evidence, is_likely_game_jvm,
+    enumerate_pids, find_child_pids, has_strong_3d_evidence, has_strong_3d_evidence_with_window,
+    is_likely_game_jvm, is_maximized_captioned_style, is_maximized_captioned_window,
     is_window_on_virtual_display, query_foreground_presenting_pid, query_process_image_path,
     query_process_window_title, query_window_title, scan_for_foreground_heuristic, scan_for_game,
     should_allow_auto_session, window_monitor_coverage, ActiveGameSession,
     HeuristicAutoDetectState, HeuristicCandidate, LivenessMode, SessionEvent, SessionManager,
     HEURISTIC_COVERAGE_THRESHOLD, HEURISTIC_IDLE_TIMEOUT, HEURISTIC_MIN_FPS,
-    HEURISTIC_MIN_SAMPLES, HEURISTIC_RESET_GAP, JVM_GAME_MIN_PRESENT_FRAMES,
+    HEURISTIC_MIN_SAMPLES, HEURISTIC_RESET_GAP, JVM_GAME_MIN_PRESENT_FRAMES, WS_CAPTION_MASK,
 };
 pub use tracker::{
-    compute_lows_from_intervals, current_qpc_ns, qpc_to_ns, quantile_r8, query_qpc_frequency,
-    FpsTracker, FrameStamp, PresentingPidInfo, SessionFpsSummary, SessionStatsAccumulator,
-    API_DEDUP_WINDOW_NS, DEAD_CHAIN_CLEANUP_NS, DISPLAY_FPS_WINDOW_NS,
+    compute_frametime_histogram, compute_lows_from_intervals, current_qpc_ns, qpc_to_ns,
+    quantile_r8, query_qpc_frequency, BenchmarkCapture, FpsTracker, FrameStamp, PresentingPidInfo,
+    SessionFpsSummary, SessionStatsAccumulator, API_DEDUP_WINDOW_NS, BENCHMARK_SAMPLE_CAP,
+    BENCHMARK_STUTTER_THRESHOLD_MS, DEAD_CHAIN_CLEANUP_NS, DISPLAY_FPS_WINDOW_NS,
     DXGKRNL_BLIT_FALLBACK_CHAIN_BIT, DXGKRNL_FALLBACK_CHAIN_BIT, FRAME_QUEUE_CAP, LOW_WINDOW_NS,
     MAX_FUTURE_SKEW_NS, MIN_SPAN_NS, MIN_VALID_DT_MS, PAUSE_GAP_CUTOFF_NS,
     PRIMARY_SWITCH_HYSTERESIS_NS, ROLLING_WINDOW_NS, STALE_STREAM_TIMEOUT_NS,
 };
-pub use wg_core::model::{EtwStatus, FpsMetrics, PresentMode, RenderApi};
+pub use wg_core::model::{
+    BenchmarkResult, BenchmarkStatus, EtwStatus, FpsMetrics, FrameTimeHistogram, PresentMode,
+    RenderApi,
+};

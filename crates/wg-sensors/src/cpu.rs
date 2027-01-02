@@ -38,14 +38,14 @@ const CPU_POWER_UNAVAILABLE_SOURCE: &str = "unavailable";
 const CPU_USAGE_PDH_SOURCE: &str = "PDH Utility";
 const CPU_USAGE_NT_SOURCE: &str = "NT Time";
 
-const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
-const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
+pub(crate) const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+pub(crate) const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
 const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
 const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
-const PDH_MIN_PRIME_DELAY: Duration = Duration::from_millis(50);
+pub(crate) const PDH_MIN_PRIME_DELAY: Duration = Duration::from_millis(50);
 
-const PDH_ARRAY_INIT_U64_LEN: usize = 256;
+pub(crate) const PDH_ARRAY_INIT_U64_LEN: usize = 256;
 const PDH_ARRAY_MAX_U64_LEN: usize = 131_072;
 const PDH_MAX_ARRAY_RETRIES: usize = 3;
 
@@ -84,17 +84,17 @@ type PdhGetFormattedCounterArrayWFn = unsafe extern "system" fn(
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct PdhFmtCounterValue {
-    c_status: u32,
-    _pad: u32,
-    double_value: f64,
+pub(crate) struct PdhFmtCounterValue {
+    pub(crate) c_status: u32,
+    pub(crate) _pad: u32,
+    pub(crate) double_value: f64,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct PdhFmtCounterValueItemW {
-    sz_name: *mut u16,
-    fmt_value: PdhFmtCounterValue,
+pub(crate) struct PdhFmtCounterValueItemW {
+    pub(crate) sz_name: *mut u16,
+    pub(crate) fmt_value: PdhFmtCounterValue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +108,7 @@ enum EnergyMeterTier {
 ///
 /// The `lib` handle is kept as a struct field so `Drop` always closes the query
 /// before `pdh.dll` is unloaded. No raw `HANDLE`/`PDH_HQUERY` type is stored.
-struct OwnedPdhQuery {
+pub(crate) struct OwnedPdhQuery {
     _lib: Library,
     query_id: usize,
     close_query: PdhCloseQueryFn,
@@ -118,7 +118,7 @@ struct OwnedPdhQuery {
 }
 
 impl OwnedPdhQuery {
-    fn open() -> Option<Self> {
+    pub(crate) fn open() -> Option<Self> {
         // SAFETY: loading standard Windows system DLL `pdh.dll`.
         let lib = unsafe { Library::new("pdh.dll") }.ok()?;
         let open_query = *unsafe { lib.get::<PdhOpenQueryWFn>(b"PdhOpenQueryW\0") }.ok()?;
@@ -148,7 +148,7 @@ impl OwnedPdhQuery {
         })
     }
 
-    fn add_english_counter(&self, path: &str) -> Option<usize> {
+    pub(crate) fn add_english_counter(&self, path: &str) -> Option<usize> {
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
         let mut counter_id: usize = 0;
         let status =
@@ -160,14 +160,27 @@ impl OwnedPdhQuery {
         }
     }
 
-    fn collect(&self) -> bool {
+    pub(crate) fn collect(&self) -> bool {
         unsafe { (self.collect_query_data)(self.query_id) == 0 }
     }
 
     /// Fetch counter array items into a reusable 8-byte-aligned `u64` buffer.
     ///
     /// Returns `(item_count, buf_bytes_used)` where `item_count * size_of::<PdhFmtCounterValueItemW>() <= buf_bytes_used`.
-    fn get_formatted_array(&self, counter_id: usize, buf: &mut Vec<u64>) -> Option<(usize, usize)> {
+    pub(crate) fn get_formatted_array(
+        &self,
+        counter_id: usize,
+        buf: &mut Vec<u64>,
+    ) -> Option<(usize, usize)> {
+        self.get_formatted_array_with_flags(counter_id, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, buf)
+    }
+
+    pub(crate) fn get_formatted_array_with_flags(
+        &self,
+        counter_id: usize,
+        flags: u32,
+        buf: &mut Vec<u64>,
+    ) -> Option<(usize, usize)> {
         if buf.is_empty() {
             buf.resize(PDH_ARRAY_INIT_U64_LEN, 0);
         }
@@ -178,7 +191,7 @@ impl OwnedPdhQuery {
             let status = unsafe {
                 (self.get_formatted_counter_array_w)(
                     counter_id,
-                    PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
+                    flags,
                     &mut buf_size,
                     &mut item_count,
                     buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW,
@@ -221,11 +234,16 @@ impl Drop for OwnedPdhQuery {
 }
 
 #[inline]
-fn is_valid_pdh_status(c_status: u32) -> bool {
+pub(crate) fn is_valid_pdh_status(c_status: u32) -> bool {
     c_status == PDH_CSTATUS_VALID_DATA || c_status == PDH_CSTATUS_NEW_DATA
 }
 
-fn read_wide_cstr_bounded(ptr: *const u16, base: *const u8, buf_end: *const u8, out: &mut String) {
+pub(crate) fn read_wide_cstr_bounded(
+    ptr: *const u16,
+    base: *const u8,
+    buf_end: *const u8,
+    out: &mut String,
+) {
     out.clear();
     if ptr.is_null() {
         return;
@@ -1159,6 +1177,7 @@ pub struct CpuCollector {
     model_name: String,
     topology: CpuTopology,
     sensor_config: SensorConfig,
+    idle_sleep_enabled: bool,
     ntdll: Option<NtDllHandle>,
     powrprof: Option<PowrProfHandle>,
     pdh: Option<PdhCpuSensors>,
@@ -1196,6 +1215,7 @@ impl CpuCollector {
             model_name,
             topology,
             sensor_config,
+            idle_sleep_enabled: true,
             ntdll: NtDllHandle::load(),
             powrprof: PowrProfHandle::load(),
             pdh: PdhCpuSensors::open(include_acpi_thermal),
@@ -1605,8 +1625,17 @@ impl MetricSource for CpuCollector {
         "cpu"
     }
 
-    fn min_interval(&self, _mode: PowerMode) -> Option<Duration> {
-        Some(Duration::ZERO)
+    fn min_interval(&self, mode: PowerMode) -> Option<Duration> {
+        match mode {
+            PowerMode::DesktopVisible | PowerMode::InGameOverlay => Some(Duration::ZERO),
+            PowerMode::TrayIdle => {
+                if self.idle_sleep_enabled {
+                    None
+                } else {
+                    Some(Duration::ZERO)
+                }
+            }
+        }
     }
 
     fn refresh(&mut self, _now: Instant, _mode: PowerMode, snapshot: &mut MetricsSnapshot) {
@@ -1615,6 +1644,19 @@ impl MetricSource for CpuCollector {
 
     fn update_sensor_config(&mut self, cfg: &SensorConfig) {
         self.apply_sensor_config(cfg);
+    }
+
+    fn update_intervals(&mut self, _slow_interval: Duration, idle_sleep_enabled: bool) {
+        self.idle_sleep_enabled = idle_sleep_enabled;
+    }
+
+    fn release_idle_resources(&mut self) {
+        // Release the PawnIO device handle while keeping `pawn_backoff` intact so waking
+        // does not retry denied/unsupported paths and cleanly reopens when installed.
+        let released = self.pawn.take().is_some();
+        if released && self.sensor_config.debug_mode {
+            tracing::debug!("released PawnIO device handle for deep idle");
+        }
     }
 }
 

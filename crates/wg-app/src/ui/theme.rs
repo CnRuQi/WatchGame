@@ -29,13 +29,12 @@ pub const RADIUS_SMALL: u8 = 8;
 
 // 统一等高卡片尺寸令牌
 pub const OVERVIEW_TOP_CARD_H: f32 = 178.0;
-pub const OVERVIEW_BOTTOM_CARD_H: f32 = 236.0;
+pub const OVERVIEW_BOTTOM_CARD_H: f32 = 260.0;
 pub const FPS_HERO_H: f32 = 138.0;
-pub const STUDIO_PREVIEW_H: f32 = 176.0;
-pub const STUDIO_CARD_MIN_H: f32 = 430.0;
-pub const HISTORY_CARD_MIN_H: f32 = 520.0;
+pub const STUDIO_PREVIEW_H: f32 = 112.0;
+pub const STUDIO_CARD_MIN_H: f32 = 388.0;
 pub const GAMES_CARD_MIN_H: f32 = 520.0;
-pub const SETTINGS_CARD_MIN_H: f32 = 340.0;
+pub const SETTINGS_CARD_MIN_H: f32 = 330.0;
 pub const SELF_CHECK_KPI_H: f32 = 80.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +71,10 @@ pub struct MiuixPalette {
     pub status_danger: Color32,
     pub status_danger_text: Color32,
     pub status_danger_soft: Color32,
+    pub ram_accent: Color32,
+    pub disk_accent: Color32,
+    pub frametime_accent: Color32,
+    pub compare_b_accent: Color32,
     pub on_primary: Color32,
     pub switch_track_off: Color32,
     pub chart_grid: Color32,
@@ -115,6 +118,10 @@ impl MiuixPalette {
             status_danger: Color32::from_rgb(0xD9, 0x36, 0x3E),
             status_danger_text: Color32::from_rgb(0xC2, 0x26, 0x2E),
             status_danger_soft: Color32::from_rgb(0xFD, 0xEC, 0xEE),
+            ram_accent: Color32::from_rgb(0xDB, 0x27, 0x77),
+            disk_accent: Color32::from_rgb(0xEA, 0x58, 0x0C),
+            frametime_accent: Color32::from_rgb(0x63, 0x66, 0xF1),
+            compare_b_accent: Color32::from_rgb(0x7C, 0x3A, 0xED),
             on_primary: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             switch_track_off: Color32::from_rgb(0xD2, 0xD7, 0xE0),
             chart_grid: Color32::from_rgb(0xDD, 0xE2, 0xEA),
@@ -168,6 +175,10 @@ impl MiuixPalette {
             status_danger: Color32::from_rgb(0xC7, 0x2E, 0x36),
             status_danger_text: Color32::from_rgb(0xFF, 0x7B, 0x80),
             status_danger_soft: Color32::from_rgb(0x38, 0x1C, 0x1F),
+            ram_accent: Color32::from_rgb(0xF4, 0x72, 0xB6),
+            disk_accent: Color32::from_rgb(0xFB, 0x92, 0x3C),
+            frametime_accent: Color32::from_rgb(0x81, 0x8C, 0xF8),
+            compare_b_accent: Color32::from_rgb(0xA7, 0x8B, 0xFA),
             on_primary: Color32::from_rgb(0xF5, 0xF7, 0xFA),
             switch_track_off: Color32::from_rgb(0x35, 0x38, 0x42),
             chart_grid: Color32::from_rgb(0x23, 0x27, 0x31),
@@ -190,19 +201,37 @@ impl MiuixPalette {
     }
 }
 
+/// Snap requested text sizes onto a small type scale. epaint rasterizes a separate glyph atlas
+/// entry for every distinct pixel size; quantizing cuts atlas memory and rasterization work
+/// substantially for CJK interfaces without a visible layout change.
+#[inline]
+fn snap_font_size(size: f32) -> f32 {
+    const SCALE: [f32; 11] = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 22.0, 28.0, 36.0];
+    let mut best = SCALE[0];
+    let mut best_d = f32::MAX;
+    for s in SCALE {
+        let d = (s - size).abs();
+        if d < best_d {
+            best = s;
+            best_d = d;
+        }
+    }
+    best
+}
+
 #[inline]
 pub fn bold_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(FONT_BOLD_NAME.into()))
+    FontId::new(snap_font_size(size), FontFamily::Name(FONT_BOLD_NAME.into()))
 }
 
 #[inline]
 pub fn regular_font(size: f32) -> FontId {
-    FontId::proportional(size)
+    FontId::proportional(snap_font_size(size))
 }
 
 #[inline]
 pub fn mono_font(size: f32) -> FontId {
-    FontId::monospace(size)
+    FontId::monospace(snap_font_size(size))
 }
 
 pub fn resolve_is_dark(mode: ThemeMode, system_dark: bool) -> bool {
@@ -268,92 +297,80 @@ fn read_first_existing(paths: &[String]) -> Option<Vec<u8>> {
 }
 
 pub fn install_miuix_fonts(ctx: &egui::Context) {
+    // Start from an empty face set: egui's bundled Latin/emoji faces are several MB that this
+    // Chinese-first UI never uses once a CJK face is available. Only fall back to the bundled
+    // defaults when no system CJK font can be found.
     let mut fonts = FontDefinitions::default();
+    fonts.font_data.clear();
+    fonts.families.clear();
 
     let local_fonts_dir = std::env::var_os("LOCALAPPDATA")
-        .map(|d| format!("{}\\Microsoft\\Windows\\Fonts", d.to_string_lossy()))
+        .map(|d| std::path::PathBuf::from(d).join("Microsoft").join("Windows").join("Fonts"))
         .unwrap_or_default();
+    let local = |name: &str| local_fonts_dir.join(name).to_string_lossy().to_string();
 
     let regular_candidates = [
-        format!("{local_fonts_dir}\\MiSans-Regular.ttf"),
-        r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
-        r"C:\Windows\Fonts\msyh.ttc".to_string(),
-        r"C:\Windows\Fonts\simhei.ttf".to_string(),
-        r"C:\Windows\Fonts\segoeui.ttf".to_string(),
-        r"C:\Windows\Fonts\arial.ttf".to_string(),
+        local("MiSans-Regular.ttf"),
+        "C:/Windows/Fonts/MiSans-Regular.ttf".to_string(),
+        "C:/Windows/Fonts/msyh.ttc".to_string(),
+        "C:/Windows/Fonts/simhei.ttf".to_string(),
+        "C:/Windows/Fonts/segoeui.ttf".to_string(),
+        "C:/Windows/Fonts/arial.ttf".to_string(),
     ];
     let bold_candidates = [
-        format!("{local_fonts_dir}\\MiSans-Semibold.ttf"),
-        format!("{local_fonts_dir}\\MiSans-Bold.ttf"),
-        r"C:\Windows\Fonts\MiSans-Semibold.ttf".to_string(),
-        r"C:\Windows\Fonts\MiSans-Bold.ttf".to_string(),
-        r"C:\Windows\Fonts\msyhbd.ttc".to_string(),
-        r"C:\Windows\Fonts\segoeuib.ttf".to_string(),
+        local("MiSans-Semibold.ttf"),
+        local("MiSans-Bold.ttf"),
+        "C:/Windows/Fonts/MiSans-Semibold.ttf".to_string(),
+        "C:/Windows/Fonts/MiSans-Bold.ttf".to_string(),
+        "C:/Windows/Fonts/msyhbd.ttc".to_string(),
+        "C:/Windows/Fonts/simhei.ttf".to_string(),
+        "C:/Windows/Fonts/segoeuib.ttf".to_string(),
     ];
     let mono_candidates = [
-        r"C:\Windows\Fonts\CascadiaMono.ttf".to_string(),
-        r"C:\Windows\Fonts\consola.ttf".to_string(),
-        r"C:\Windows\Fonts\cour.ttf".to_string(),
+        "C:/Windows/Fonts/CascadiaMono.ttf".to_string(),
+        "C:/Windows/Fonts/consola.ttf".to_string(),
+        "C:/Windows/Fonts/cour.ttf".to_string(),
     ];
 
-    let has_regular = if let Some(bytes) = read_first_existing(&regular_candidates) {
-        fonts
-            .font_data
-            .insert("cjk_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "cjk_ui".to_owned());
-        true
-    } else {
-        false
+    let Some(regular_bytes) = read_first_existing(&regular_candidates) else {
+        // No usable system font: restore egui defaults and bind the bold family name to its
+        // proportional family so `bold_font(...)` never panics on missing family bindings.
+        let mut fallback = FontDefinitions::default();
+        if let Some(prop) = fallback.families.get(&FontFamily::Proportional).cloned() {
+            fallback.families.insert(FontFamily::Name(FONT_BOLD_NAME.into()), prop);
+        }
+        ctx.set_fonts(fallback);
+        return;
     };
+    fonts
+        .font_data
+        .insert("cjk_ui".to_owned(), Arc::new(FontData::from_owned(regular_bytes)));
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .push("cjk_ui".to_owned());
 
-    let has_bold = if let Some(bytes) = read_first_existing(&bold_candidates) {
+    let mut bold_chain = Vec::new();
+    if let Some(bytes) = read_first_existing(&bold_candidates) {
         fonts
             .font_data
             .insert(FONT_BOLD_NAME.to_owned(), Arc::new(FontData::from_owned(bytes)));
-        true
-    } else {
-        false
-    };
+        bold_chain.push(FONT_BOLD_NAME.to_owned());
+    }
+    bold_chain.push("cjk_ui".to_owned());
+    fonts
+        .families
+        .insert(FontFamily::Name(FONT_BOLD_NAME.into()), bold_chain);
 
+    let mono_entry = fonts.families.entry(FontFamily::Monospace).or_default();
     if let Some(bytes) = read_first_existing(&mono_candidates) {
         fonts
             .font_data
             .insert("ui_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "ui_mono".to_owned());
+        mono_entry.push("ui_mono".to_owned());
     }
-    if has_regular {
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("cjk_ui".to_owned());
-    }
-
-    let mut bold_chain = Vec::new();
-    if has_bold {
-        bold_chain.push(FONT_BOLD_NAME.to_owned());
-    }
-    if has_regular {
-        bold_chain.push("cjk_ui".to_owned());
-    }
-    if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
-        for name in prop {
-            if !bold_chain.contains(name) {
-                bold_chain.push(name.clone());
-            }
-        }
-    }
-    fonts
-        .families
-        .insert(FontFamily::Name(FONT_BOLD_NAME.into()), bold_chain);
+    mono_entry.push("cjk_ui".to_owned());
 
     ctx.set_fonts(fonts);
 }
@@ -546,6 +563,25 @@ pub fn format_speed_kb(kb_s: f32) -> String {
     }
 }
 
+/// 4-bucket frame-time distribution palette `(bar, text, soft_bg)` with WCAG AA text contrast.
+pub fn histogram_bucket_colors(p: &MiuixPalette, idx: usize) -> (Color32, Color32, Color32) {
+    if p.is_dark {
+        match idx {
+            0 => (Color32::from_rgb(0x38, 0xBD, 0xF8), Color32::from_rgb(0x7D, 0xD3, 0xFC), Color32::from_rgb(0x13, 0x2B, 0x3D)),
+            1 => (Color32::from_rgb(0x34, 0xC7, 0x7B), Color32::from_rgb(0x52, 0xDA, 0x92), Color32::from_rgb(0x16, 0x30, 0x24)),
+            2 => (Color32::from_rgb(0xF5, 0xA5, 0x24), Color32::from_rgb(0xFF, 0xB8, 0x4D), Color32::from_rgb(0x33, 0x26, 0x14)),
+            _ => (Color32::from_rgb(0xE0, 0x52, 0x59), Color32::from_rgb(0xFF, 0x7B, 0x80), Color32::from_rgb(0x38, 0x1C, 0x1F)),
+        }
+    } else {
+        match idx {
+            0 => (Color32::from_rgb(0x0E, 0xA5, 0xE9), Color32::from_rgb(0x03, 0x69, 0xA1), Color32::from_rgb(0xE0, 0xF2, 0xFE)),
+            1 => (Color32::from_rgb(0x16, 0xA3, 0x60), Color32::from_rgb(0x0E, 0x7A, 0x46), Color32::from_rgb(0xE8, 0xF8, 0xEF)),
+            2 => (Color32::from_rgb(0xDF, 0x80, 0x12), Color32::from_rgb(0x9E, 0x52, 0x04), Color32::from_rgb(0xFF, 0xF4, 0xE5)),
+            _ => (Color32::from_rgb(0xD9, 0x36, 0x3E), Color32::from_rgb(0xC2, 0x26, 0x2E), Color32::from_rgb(0xFD, 0xEC, 0xEE)),
+        }
+    }
+}
+
 /// 统一数据来源徽章配色（PawnIO MSR / NVML / ETW / PDH / ACPI / WIN / 回退）。
 pub fn source_badge_colors(p: &MiuixPalette, source: &str) -> (Color32, Color32) {
     let lower = source.trim().to_ascii_lowercase();
@@ -609,6 +645,15 @@ mod tests {
             assert!(
                 ratio >= 4.5,
                 "{name} WCAG AA text fail: {label} = {ratio:.2}:1 (expected >= 4.5)"
+            );
+        }
+
+        for i in 0..4 {
+            let (_, fg, bg) = histogram_bucket_colors(p, i);
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{name} WCAG AA histogram bucket {i} fail: {ratio:.2}:1 (expected >= 4.5)"
             );
         }
 

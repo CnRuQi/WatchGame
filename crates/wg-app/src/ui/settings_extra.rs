@@ -1,10 +1,10 @@
 use eframe::egui::{self, Margin, RichText, Ui, Vec2};
 
 use super::client::UiCmd;
-use super::theme::{bold_font, format_bytes, mono_font, regular_font};
+use super::theme::{format_bytes, mono_font, regular_font};
 use super::widgets::{
     miuix_badge, miuix_button, miuix_card, miuix_divider, miuix_inset_box, miuix_section_header,
-    miuix_switch, ButtonShape, ButtonTone,
+    miuix_slider, miuix_switch, ButtonShape, ButtonTone,
 };
 use super::UiViewCtx;
 
@@ -50,14 +50,6 @@ pub fn render_driver_optimization_card(ui: &mut Ui, ctx: &mut UiViewCtx<'_>) {
             });
         });
 
-        ui.add_space(6.0);
-        miuix_inset_box(ui, p, Margin::symmetric(10, 7), |ui| {
-            ui.label(
-                RichText::new("安全说明：WatchGame 不含 Ring0 HWiNFO 驱动，天然不访问 EC / SMBus / SW SMI / Corsair USB，无系统死锁与反作弊风险。")
-                    .font(regular_font(11.0))
-                    .color(p.status_ok_text),
-            );
-        });
         ui.add_space(8.0);
 
         let sc = &mut ctx.draft_config.sensors;
@@ -84,13 +76,178 @@ pub fn render_driver_optimization_card(ui: &mut Ui, ctx: &mut UiViewCtx<'_>) {
                 }
                 save_now = true;
             }
-            if miuix_switch(&mut cols[1], p, "sen_instant_pwr_opt", &mut sc.prefer_instant_gpu_power, "GPU 功耗优先显示瞬时值 (NVML 186)").changed() {
+            if miuix_switch(&mut cols[1], p, "sen_instant_pwr_opt", &mut sc.prefer_instant_gpu_power, "GPU 功耗优先显示瞬时值").on_hover_text("优先读取 NVML 瞬时功率（Field 186）；关闭时回退平均功率").changed() {
                 save_now = true;
             }
             if miuix_switch(&mut cols[1], p, "sen_disable_acpi", &mut sc.disable_acpi_thermal, "禁用 ACPI Thermal Zone 温度回退").changed() {
                 save_now = true;
             }
             if miuix_switch(&mut cols[1], p, "sen_audio_compat", &mut sc.audio_compat_timer_mode, "音频兼容低抖动等待模式（停用高精度定时器）").changed() {
+                save_now = true;
+            }
+        });
+    });
+
+    if save_now {
+        ctx.client
+            .send(UiCmd::SaveConfigQuiet(Box::new(ctx.draft_config.clone())));
+    }
+}
+
+pub fn render_alerts_and_benchmark_card(
+    ui: &mut Ui,
+    ctx: &mut UiViewCtx<'_>,
+    capturing_bench_hotkey: &mut bool,
+) {
+    let p = ctx.palette;
+    let mut save_now = false;
+
+    if *capturing_bench_hotkey {
+        let mut captured: Option<String> = None;
+        let mut cancelled = false;
+        ui.input(|input| {
+            for ev in &input.events {
+                if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = ev {
+                    if *key == egui::Key::Escape {
+                        cancelled = true;
+                        break;
+                    }
+                    let is_fn = matches!(
+                        key,
+                        egui::Key::F1 | egui::Key::F2 | egui::Key::F3 | egui::Key::F4
+                            | egui::Key::F5 | egui::Key::F6 | egui::Key::F7 | egui::Key::F8
+                            | egui::Key::F9 | egui::Key::F10 | egui::Key::F11 | egui::Key::F12
+                    );
+                    if !(modifiers.ctrl || modifiers.alt || modifiers.shift) && !is_fn {
+                        continue;
+                    }
+                    let key_name = format!("{key:?}").replace("Num", "");
+                    let mut parts = Vec::new();
+                    if modifiers.ctrl { parts.push("Ctrl".to_string()); }
+                    if modifiers.alt { parts.push("Alt".to_string()); }
+                    if modifiers.shift { parts.push("Shift".to_string()); }
+                    parts.push(key_name);
+                    captured = Some(parts.join("+"));
+                    break;
+                }
+            }
+        });
+        if cancelled {
+            *capturing_bench_hotkey = false;
+        } else if let Some(combo) = captured {
+            ctx.draft_config.benchmark.hotkey_benchmark = combo.clone();
+            *capturing_bench_hotkey = false;
+            save_now = true;
+            (ctx.toast_fn)(format!("已绑定录帧热键: {combo}"), false);
+        }
+    }
+
+    miuix_card(ui, p, Margin::same(14), |ui| {
+        ui.columns(2, |cols| {
+            cols[0].spacing_mut().item_spacing.y = 5.0;
+            cols[1].spacing_mut().item_spacing.y = 5.0;
+
+            miuix_section_header(&mut cols[0], p, "硬件高温 / 掉帧告警", None);
+            let alerts = &mut ctx.draft_config.alerts;
+            if miuix_switch(&mut cols[0], p, "al_enabled", &mut alerts.enabled, "启用超温 / 低帧率告警").changed() {
+                save_now = true;
+            }
+            let cpu_t_lbl = format!("{:.0}°C", alerts.cpu_temp_threshold_c);
+            miuix_slider(&mut cols[0], p, "CPU 温度告警线", &mut alerts.cpu_temp_threshold_c, 50.0..=110.0, p.status_warn, &cpu_t_lbl);
+            let gpu_t_lbl = format!("{:.0}°C", alerts.gpu_temp_threshold_c);
+            miuix_slider(&mut cols[0], p, "GPU 温度告警线", &mut alerts.gpu_temp_threshold_c, 50.0..=105.0, p.status_warn, &gpu_t_lbl);
+            let fps_lbl = if alerts.low_fps_threshold <= 0.0 {
+                "关闭".to_string()
+            } else {
+                format!("{:.0} FPS", alerts.low_fps_threshold)
+            };
+            miuix_slider(&mut cols[0], p, "低帧率告警线", &mut alerts.low_fps_threshold, 0.0..=240.0, p.status_danger, &fps_lbl);
+            cols[0].horizontal_wrapped(|ui| {
+                if miuix_switch(ui, p, "al_tray", &mut alerts.tray_notify, "托盘通知提醒（默认关）").changed() {
+                    save_now = true;
+                }
+                for cd in [30u32, 60, 180, 300] {
+                    let lbl = format!("{cd}s");
+                    if miuix_button(
+                        ui,
+                        p,
+                        &lbl,
+                        Vec2::new(42.0, 20.0),
+                        if alerts.cooldown_secs == cd { ButtonTone::Primary } else { ButtonTone::Secondary },
+                        ButtonShape::Pill,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        alerts.cooldown_secs = cd;
+                        save_now = true;
+                    }
+                }
+            });
+
+            miuix_section_header(&mut cols[1], p, "Benchmark 基准录帧", None);
+            let bench = &mut ctx.draft_config.benchmark;
+            cols[1].horizontal(|ui| {
+                ui.label(RichText::new("录帧热键").font(regular_font(12.0)).color(p.text_secondary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if miuix_button(ui, p, "清空", Vec2::new(44.0, 22.0), ButtonTone::Secondary, ButtonShape::Rounded, !bench.hotkey_benchmark.is_empty()).clicked() {
+                        bench.hotkey_benchmark.clear();
+                        *capturing_bench_hotkey = false;
+                        save_now = true;
+                    }
+                    let txt = if *capturing_bench_hotkey {
+                        "请按下组合键…"
+                    } else if bench.hotkey_benchmark.is_empty() {
+                        "未绑定"
+                    } else {
+                        bench.hotkey_benchmark.as_str()
+                    };
+                    if miuix_button(
+                        ui,
+                        p,
+                        txt,
+                        Vec2::new(118.0, 22.0),
+                        if *capturing_bench_hotkey { ButtonTone::Tonal } else { ButtonTone::Secondary },
+                        ButtonShape::Rounded,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        *capturing_bench_hotkey = !*capturing_bench_hotkey;
+                    }
+                });
+            });
+            cols[1].horizontal_wrapped(|ui| {
+                ui.label(RichText::new("默认时长").font(regular_font(11.5)).color(p.text_secondary));
+                for d in [0u32, 30, 60, 120] {
+                    let lbl = if d == 0 { "手动".to_string() } else { format!("{d}s") };
+                    if miuix_button(
+                        ui,
+                        p,
+                        &lbl,
+                        Vec2::new(48.0, 22.0),
+                        if bench.default_duration_secs == d { ButtonTone::Primary } else { ButtonTone::Secondary },
+                        ButtonShape::Pill,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        bench.default_duration_secs = d;
+                        save_now = true;
+                    }
+                }
+            });
+            let mut dur_f = bench.default_duration_secs as f32;
+            let dur_lbl = if bench.default_duration_secs == 0 {
+                "手动停止".to_string()
+            } else {
+                format!("{} s", bench.default_duration_secs)
+            };
+            if miuix_slider(&mut cols[1], p, "录帧自动时长", &mut dur_f, 0.0..=600.0, p.primary_accent, &dur_lbl).changed() {
+                bench.default_duration_secs = (dur_f / 10.0).round() as u32 * 10;
+            }
+            if miuix_switch(&mut cols[1], p, "bm_autosave", &mut bench.auto_save_history, "录帧结束自动标记基准会话（BENCH）").changed() {
                 save_now = true;
             }
         });
@@ -281,11 +438,5 @@ pub fn render_cache_cleanup_card(
             }
         });
 
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("提示：清空全部历史仅删除已结束的历史会话及采样点，不影响当前进行中的游戏会话。")
-                .font(bold_font(10.5))
-                .color(p.text_tertiary),
-        );
     });
 }

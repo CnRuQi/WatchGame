@@ -11,19 +11,20 @@ use arc_swap::ArcSwap;
 use chrono::Utc;
 use crossbeam_channel::unbounded;
 use tracing::{debug, info, warn};
-use wg_core::config::{AppConfig, OverlayPreset};
+use wg_core::config::{AppConfig, OverlayConfig, OverlayPreset, PerGameProfile};
 use wg_core::handle::{
     is_current_process_elevated, open_process_query_limited, CancelSignal, HighResTimer,
     JobObjectGuard, OwnedWinHandle,
 };
 use wg_core::ipc::{IpcRequest, IpcResponse};
 use wg_core::model::{
-    ActiveSessionInfo, EtwStatus, FpsMetrics, PowerMode, PresentMode, RenderApi, SessionEndReason,
-    SessionSampleRow, FRAME_TIME_HISTORY_CAP,
+    ActiveSessionInfo, AlertState, BenchmarkStatus, EtwStatus, FpsMetrics, PowerMode, PresentMode,
+    RenderApi, SessionEndReason, SessionSampleRow, FRAME_TIME_HISTORY_CAP,
 };
 use wg_fps::{
     current_qpc_ns, query_foreground_presenting_pid, scan_for_foreground_heuristic, scan_for_game,
-    EtwFpsEngine, FpsTracker, HeuristicAutoDetectState, SessionEvent, SessionManager,
+    BenchmarkCapture, EtwFpsEngine, FpsTracker, HeuristicAutoDetectState, SessionEvent,
+    SessionManager,
 };
 use wg_overlay::{OverlayController, OverlayEvent, OverlayOptions};
 use wg_sensors::{ProcessScanner, SensorEngine, SensorEngineConfig};
@@ -35,7 +36,9 @@ use windows::Win32::System::Threading::{
     CreateEventW, OpenEventW, QueryFullProcessImageNameW, SetEvent, EVENT_MODIFY_STATE,
     PROCESS_NAME_WIN32,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, IsIconic, PostMessageW, RegisterClassW, SetForegroundWindow, ShowWindow,
@@ -54,8 +57,19 @@ pub(crate) mod updater;
 
 const WM_APP_QUIT: u32 = WM_APP + 201;
 const WM_APP_SYNC_TRAY: u32 = WM_APP + 202;
-pub(crate) const OPEN_OVERLAY_TAB_EVENT: &str = r"Local\WatchGame_OpenOverlayTab_v1";
-pub(crate) const OPEN_HISTORY_TAB_EVENT: &str = r"Local\WatchGame_OpenHistoryTab_v1";
+const WM_APP_SYNC_TOOLTIP: u32 = WM_APP + 203;
+const TRAY_TOOLTIP_INTERVAL: Duration = Duration::from_secs(2);
+const DEEP_IDLE_AFTER: Duration = Duration::from_secs(30);
+const GAME_SCAN_IDLE_INTERVAL: Duration = Duration::from_secs(2);
+const MIN_HEURISTIC_SESSION_SECS: u64 = 3;
+const DIAGNOSTICS_LOG_TAIL_LINES: usize = 100;
+const DIAGNOSTICS_LOG_READ_CAP_BYTES: u64 = 512 * 1024;
+pub(crate) fn open_overlay_tab_event_name() -> String {
+    format!(r"Local\WatchGame_OpenOverlayTab_v1{}", wg_core::ipc::instance_suffix())
+}
+pub(crate) fn open_history_tab_event_name() -> String {
+    format!(r"Local\WatchGame_OpenHistoryTab_v1{}", wg_core::ipc::instance_suffix())
+}
 
 const GAME_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const ETW_HEALTH_INTERVAL: Duration = Duration::from_secs(2);
@@ -69,8 +83,9 @@ const FOREGROUND_PREVIEW_MIN_SAMPLES: u64 = 5;
 
 fn signal_named_event(name: &str) {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let sa = wg_core::current_user_security_attributes();
     let opened = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) }
-        .or_else(|_| unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) });
+        .or_else(|_| unsafe { CreateEventW(sa.as_ref().map(|g| g.as_ptr()), false, false, PCWSTR(wide.as_ptr())) });
     if let Ok(raw) = opened {
         if let Ok(handle) = OwnedWinHandle::from_win32(raw) {
             let _ = unsafe { SetEvent(handle.as_win32()) };
@@ -80,24 +95,25 @@ fn signal_named_event(name: &str) {
 
 fn create_named_event(name: &str) -> Option<OwnedWinHandle> {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let raw = unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }.ok()?;
+    let sa = wg_core::current_user_security_attributes();
+    let raw = unsafe { CreateEventW(sa.as_ref().map(|g| g.as_ptr()), false, false, PCWSTR(wide.as_ptr())) }.ok()?;
     OwnedWinHandle::from_win32(raw).ok()
 }
 
 fn signal_open_overlay_tab_event() {
-    signal_named_event(OPEN_OVERLAY_TAB_EVENT);
+    signal_named_event(&open_overlay_tab_event_name());
 }
 
 fn signal_open_history_tab_event() {
-    signal_named_event(OPEN_HISTORY_TAB_EVENT);
+    signal_named_event(&open_history_tab_event_name());
 }
 
 pub(crate) fn create_open_overlay_tab_event() -> Option<OwnedWinHandle> {
-    create_named_event(OPEN_OVERLAY_TAB_EVENT)
+    create_named_event(&open_overlay_tab_event_name())
 }
 
 pub(crate) fn create_open_history_tab_event() -> Option<OwnedWinHandle> {
-    create_named_event(OPEN_HISTORY_TAB_EVENT)
+    create_named_event(&open_history_tab_event_name())
 }
 
 fn query_process_exe_basename(pid: u32) -> Option<String> {
@@ -365,6 +381,12 @@ struct DaemonContext {
     etw: Mutex<Option<EtwFpsEngine>>,
     sessions: Mutex<SessionManager>,
     active_db_session: Mutex<Option<(i64, ActiveSessionInfo)>>,
+    active_session_is_heuristic: AtomicBool,
+    active_session_frame_samples: AtomicU64,
+    active_profile_exe: Mutex<Option<String>>,
+    benchmark: Mutex<Option<BenchmarkCapture>>,
+    last_alert_notify_at: Mutex<Option<Instant>>,
+    tray_tooltip_text: Mutex<String>,
     pinned_target: Mutex<Option<PinnedTarget>>,
     overlay: Mutex<Option<OverlayController>>,
     weather: Mutex<WeatherController>,
@@ -450,7 +472,12 @@ impl DaemonContext {
             msg
         })?;
         let pid_str = std::process::id().to_string();
+        let suffix = wg_core::ipc::instance_suffix();
         let mut args = vec!["--ui", "--daemon-pid", &pid_str];
+        if !suffix.is_empty() {
+            args.push("--instance-suffix");
+            args.push(&suffix);
+        }
         if let Some(tab_name) = tab {
             args.push("--tab");
             args.push(tab_name);
@@ -483,6 +510,110 @@ impl DaemonContext {
         }
     }
 
+    fn effective_overlay_for(&self, cfg: &AppConfig) -> OverlayConfig {
+        let profile_exe = self
+            .active_profile_exe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(exe) = profile_exe {
+            if let Some(profile) = cfg.resolve_profile(&exe) {
+                let mut eff = PerGameProfile::apply_profile(&cfg.overlay, profile);
+                eff.preview_mode = cfg.overlay.preview_mode;
+                return eff;
+            }
+        }
+        cfg.overlay.clone()
+    }
+
+    fn push_effective_overlay(&self, cfg: &AppConfig, force_redraw: bool) {
+        let eff = self.effective_overlay_for(cfg);
+        if let Some(overlay) = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            overlay.update_config(eff);
+            overlay.set_benchmark_hotkey(cfg.benchmark.hotkey_benchmark.clone());
+            if force_redraw {
+                overlay.force_redraw();
+            }
+        }
+    }
+
+    fn start_benchmark(&self, duration_secs: Option<u32>) -> Result<BenchmarkStatus, String> {
+        let active = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_session();
+        let Some(info) = active else {
+            return Err("请先启动或强绑游戏会话（或启动模拟会话）后再开始 Benchmark 录帧".to_string());
+        };
+        let cfg = self.config.load();
+        let effective_duration = match duration_secs {
+            Some(secs) => Some(secs),
+            None => Some(cfg.benchmark.default_duration_secs),
+        };
+        let now = Instant::now();
+        let cap = BenchmarkCapture::start(info.exe_name, effective_duration, now);
+        let status = cap.status(now);
+        *self.benchmark.lock().unwrap_or_else(|e| e.into_inner()) = Some(cap);
+        self.sensors.update_benchmark(status.clone());
+        self.notify_tray_sync();
+        Ok(status)
+    }
+
+    fn stop_benchmark(&self, mark_history: bool, override_db_id: Option<i64>) -> BenchmarkStatus {
+        let now = Instant::now();
+        let status = {
+            let mut guard = self.benchmark.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cap) = guard.as_mut() {
+                if cap.is_active() {
+                    let _ = cap.finish(now);
+                }
+                cap.status(now)
+            } else {
+                BenchmarkStatus::default()
+            }
+        };
+        self.sensors.update_benchmark(status.clone());
+        if mark_history && self.config.load().benchmark.auto_save_history {
+            let db_id = override_db_id.or_else(|| {
+                self.active_db_session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|(id, _)| *id)
+            });
+            if let Some(id) = db_id {
+                if let Err(err) = self.storage.mark_session_benchmark(id, true) {
+                    warn!(error = %err, db_id = id, "failed to mark session as benchmark");
+                }
+            }
+        }
+        self.notify_tray_sync();
+        status
+    }
+
+    fn toggle_benchmark(&self) {
+        let is_active = self
+            .benchmark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(BenchmarkCapture::is_active);
+        if is_active {
+            let _ = self.stop_benchmark(true, None);
+        } else if let Err(err) = self.start_benchmark(None) {
+            warn!(error = %err, "benchmark toggle failed");
+        }
+    }
+
+    fn is_benchmark_active(&self) -> bool {
+        self.benchmark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(BenchmarkCapture::is_active)
+    }
+
     fn update_config_and_save<F>(&self, mutate: F) -> AppConfig
     where
         F: FnOnce(&mut AppConfig),
@@ -496,9 +627,7 @@ impl DaemonContext {
         }
         self.config.store(Arc::new(next.clone()));
 
-        if let Some(overlay) = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            overlay.update_config(next.overlay.clone());
-        }
+        self.push_effective_overlay(&next, false);
         self.notify_tray_sync();
         next
     }
@@ -511,21 +640,23 @@ impl DaemonContext {
     }
 
     /// Update runtime-only `overlay.preview_mode` strictly in memory (never written to disk).
-    fn set_preview_runtime(&self, enabled: bool) {
-        let _lock = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = (**self.config.load()).clone();
-        if next.overlay.preview_mode == enabled {
-            if let Some(overlay) = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                overlay.set_preview(enabled);
+    /// Returns the effective in-memory config so IPC callers can echo actual state to UI.
+    fn set_preview_runtime(&self, enabled: bool) -> AppConfig {
+        let next = {
+            let _lock = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = (**self.config.load()).clone();
+            next.overlay.preview_mode = enabled;
+            // Explicit preview must be able to show the overlay even if the user previously turned
+            // the persistent overlay switch off (kept in memory only; not saved to config.toml).
+            if enabled && !next.overlay.enabled {
+                next.overlay.enabled = true;
             }
-            return;
-        }
-        next.overlay.preview_mode = enabled;
-        self.config.store(Arc::new(next));
-        if let Some(overlay) = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            overlay.set_preview(enabled);
-        }
+            self.config.store(Arc::new(next.clone()));
+            next
+        };
+        self.push_effective_overlay(&next, true);
         self.notify_tray_sync();
+        next
     }
 
     fn apply_etw_health_to_snapshot(&self, snap: &mut wg_core::model::MetricsSnapshot) {
@@ -561,6 +692,15 @@ impl DaemonContext {
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 SessionEvent::Started(mut info) => {
+                    let is_heur = self
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_active_heuristic();
+                    self.active_session_is_heuristic
+                        .store(is_heur, Ordering::Release);
+                    self.active_session_frame_samples
+                        .store(0, Ordering::Release);
                     let db_id = match self.storage.start_session(
                         info.exe_name.clone(),
                         info.exe_path.clone(),
@@ -592,12 +732,29 @@ impl DaemonContext {
                         let mut next = (**self.config.load()).clone();
                         if next.overlay.preview_mode {
                             next.overlay.preview_mode = false;
-                            self.config.store(Arc::new(next));
+                            self.config.store(Arc::new(next.clone()));
                             info!(
                                 pid = info.pid,
                                 exe = %info.exe_name,
                                 "auto-disabled overlay preview_mode for real game session"
                             );
+                        }
+                        let matched_profile = next.resolve_profile(&info.exe_name).cloned();
+                        *self
+                            .active_profile_exe
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            matched_profile.as_ref().map(|_| info.exe_name.clone());
+                        if let Some(overlay) =
+                            self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            if let Some(profile) = matched_profile {
+                                let eff = PerGameProfile::apply_profile(&next.overlay, &profile);
+                                info!(exe = %info.exe_name, "applying in-memory per-game overlay profile");
+                                overlay.update_config(eff);
+                            } else {
+                                overlay.update_config(next.overlay.clone());
+                            }
                         }
                     }
 
@@ -646,8 +803,34 @@ impl DaemonContext {
                             .map(|(id, _)| id)
                             .unwrap_or(info.session_id)
                     };
+                    let was_heuristic = self
+                        .active_session_is_heuristic
+                        .swap(false, Ordering::AcqRel);
+                    let session_samples = self
+                        .active_session_frame_samples
+                        .swap(0, Ordering::AcqRel);
 
-                    if let Err(err) = self.storage.end_session(
+                    let bench_was_active = self.is_benchmark_active();
+                    if bench_was_active {
+                        let _ = self.stop_benchmark(true, Some(db_id));
+                    }
+
+                    let drop_noise = was_heuristic
+                        && !info.is_mock
+                        && !bench_was_active
+                        && duration_s < MIN_HEURISTIC_SESSION_SECS
+                        && session_samples == 0;
+                    if drop_noise {
+                        info!(
+                            db_id,
+                            exe = %info.exe_name,
+                            duration_s,
+                            "dropping <3s zero-sample heuristic noise session"
+                        );
+                        if let Err(err) = self.storage.delete_session(db_id) {
+                            warn!(error = %err, db_id, "failed to delete heuristic noise session");
+                        }
+                    } else if let Err(err) = self.storage.end_session(
                         db_id,
                         end_time_unix,
                         duration_s as i64,
@@ -678,22 +861,32 @@ impl DaemonContext {
                     }
 
                     let cfg_snapshot = self.config.load();
-                    if !info.is_mock && cfg_snapshot.reports.max_retained_sessions > 0 {
+                    if !drop_noise && !info.is_mock && cfg_snapshot.reports.max_retained_sessions > 0 {
                         let keep = cfg_snapshot.reports.max_retained_sessions;
                         if let Err(err) = self.storage.prune_old_sessions(keep) {
                             warn!(error = %err, keep, "failed to auto-prune old sessions");
                         }
                     }
 
+                    let had_profile = self
+                        .active_profile_exe
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .is_some();
                     if let Some(overlay) =
                         self.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                     {
                         overlay.set_target_pid(None);
+                        if had_profile {
+                            overlay.update_config(cfg_snapshot.overlay.clone());
+                        }
                         if self.mock_forced_preview.swap(false, Ordering::AcqRel) {
                             overlay.set_preview(cfg_snapshot.overlay.preview_mode);
                         }
                     }
-                    if !info.is_mock
+                    if !drop_noise
+                        && !info.is_mock
                         && !cfg_snapshot.reports.disable_auto_popup
                         && cfg_snapshot.reports.popup_report_after_game
                     {
@@ -781,15 +974,10 @@ impl DaemonContext {
             IpcRequest::SetOverlayPreview(enabled) => {
                 self.touch_ui_heartbeat();
                 self.mock_forced_preview.store(false, Ordering::Release);
-                let has_real_game = self
-                    .active_db_session
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .is_some_and(|(_, info)| !info.is_mock);
-                let effective = enabled && !has_real_game;
-                self.set_preview_runtime(effective);
-                IpcResponse::Ack
+                self.set_preview_runtime(enabled);
+                IpcResponse::OverlayPreviewState {
+                    enabled: self.config.load().overlay.preview_mode,
+                }
             }
             IpcRequest::SetOverlayVisible(enabled) => {
                 self.touch_ui_heartbeat();
@@ -800,6 +988,32 @@ impl DaemonContext {
                 self.touch_ui_heartbeat();
                 self.apply_overlay_only(|cfg| cfg.overlay.locked = locked);
                 IpcResponse::Ack
+            }
+            IpcRequest::SetOverlayPreset(preset) => {
+                self.touch_ui_heartbeat();
+                self.apply_overlay_only(|cfg| cfg.overlay.preset = preset);
+                IpcResponse::Ack
+            }
+            IpcRequest::StartBenchmark { duration_secs } => {
+                self.touch_ui_heartbeat();
+                match self.start_benchmark(duration_secs) {
+                    Ok(status) => IpcResponse::Benchmark(status),
+                    Err(err) => IpcResponse::Error(err),
+                }
+            }
+            IpcRequest::StopBenchmark => {
+                self.touch_ui_heartbeat();
+                IpcResponse::Benchmark(self.stop_benchmark(true, None))
+            }
+            IpcRequest::ExportDiagnostics { output_path } => {
+                self.touch_ui_heartbeat();
+                match self.export_diagnostics_json(&output_path) {
+                    Ok(bytes) => IpcResponse::DiagnosticsExported {
+                        path: output_path,
+                        bytes,
+                    },
+                    Err(err) => IpcResponse::Error(err),
+                }
             }
             IpcRequest::ResetFpsLows => {
                 self.tracker
@@ -903,13 +1117,22 @@ impl DaemonContext {
                     Err(err) => IpcResponse::Error(err.to_string()),
                 }
             }
-            IpcRequest::RequestElevateRestart => match launch_elevated_self(true) {
-                Ok(()) => {
-                    self.schedule_delayed_shutdown(80, "wg-elevate-exit");
-                    IpcResponse::Ack
+            IpcRequest::RequestElevateRestart => {
+                if self.is_elevated {
+                    return IpcResponse::Error("当前已以管理员权限运行，无需重复提权".to_string());
                 }
-                Err(err) => IpcResponse::Error(err),
-            },
+                match launch_elevated_self(true) {
+                    Ok(()) => {
+                        info!("elevated restart process verified; scheduling predecessor shutdown");
+                        self.schedule_delayed_shutdown(250, "wg-elevate-exit");
+                        IpcResponse::Ack
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "elevate restart failed; keeping current non-elevated daemon running");
+                        IpcResponse::Error(err)
+                    }
+                }
+            }
             IpcRequest::CheckForUpdates => {
                 self.touch_ui_heartbeat();
                 let update_cfg = self.config.load().update.clone();
@@ -1047,6 +1270,50 @@ impl DaemonContext {
         }
     }
 
+    fn export_diagnostics_json(&self, output_path: &str) -> Result<u64, String> {
+        let out_path = PathBuf::from(output_path);
+        wg_storage::validate_output_path_with_ext("json", &out_path)
+            .map_err(|e| format!("导出路径不合法: {e}"))?;
+
+        let mut cfg_redacted = (**self.config.load()).clone();
+        if !cfg_redacted.update.custom_proxy_url.trim().is_empty() {
+            cfg_redacted.update.custom_proxy_url = "<redacted>".to_string();
+        }
+        if !cfg_redacted.reports.weather_city.trim().is_empty() {
+            cfg_redacted.reports.weather_city = "<redacted>".to_string();
+        }
+
+        let mut snap = (*self.sensors.latest()).clone();
+        self.apply_etw_health_to_snapshot(&mut snap);
+        let (etw_events_lost, etw_buffers_lost, etw_decode_fallback_count) = *self
+            .etw_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let recent_logs = read_recent_log_lines(DIAGNOSTICS_LOG_TAIL_LINES);
+
+        let bundle = serde_json::json!({
+            "exported_at_unix_ms": Utc::now().timestamp_millis(),
+            "app_version": wg_core::APP_VERSION,
+            "is_elevated": self.is_elevated,
+            "is_portable": wg_core::is_portable_mode(),
+            "instance_suffix": wg_core::ipc::instance_suffix(),
+            "etw_health": {
+                "status": snap.etw_status,
+                "events_lost": etw_events_lost,
+                "buffers_lost": etw_buffers_lost,
+                "decode_fallback_count": etw_decode_fallback_count,
+            },
+            "config_redacted": cfg_redacted,
+            "snapshot": snap,
+            "recent_logs": recent_logs,
+        });
+        let bytes = serde_json::to_vec_pretty(&bundle)
+            .map_err(|e| format!("序列化诊断报告失败: {e}"))?;
+        wg_storage::write_file_atomic(&out_path, &bytes)
+            .map_err(|e| format!("写入诊断报告失败: {e}"))?;
+        Ok(bytes.len() as u64)
+    }
+
     fn schedule_delayed_shutdown(&self, delay_ms: u64, thread_name: &str) {
         let shutdown = self.shutdown.clone();
         let tray_raw = self.tray_hwnd.load(Ordering::Acquire);
@@ -1103,34 +1370,52 @@ impl DaemonContext {
 pub fn launch_elevated_self(show_ui: bool) -> Result<(), String> {
     let exe_path = std::env::current_exe().map_err(|e| format!("获取自身路径失败: {e}"))?;
     let mut args = format!("--wait-exit-pid {}", std::process::id());
+    let suffix = wg_core::ipc::instance_suffix();
+    if !suffix.is_empty() {
+        // Environment variables are not propagated by `runas` elevation; pass suffix on argv.
+        args.push_str(&format!(" --instance-suffix {suffix}"));
+    }
     if !show_ui {
         args.push_str(" --minimized");
     }
-    let exe_wide: Vec<u16> = exe_path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let dir = exe_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("C:/"));
+    let exe_wide: Vec<u16> = exe_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dir_wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let args_wide: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
 
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(exe_wide.as_ptr()),
-            PCWSTR(args_wide.as_ptr()),
-            None,
-            SW_SHOWNORMAL,
-        )
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe_wide.as_ptr()),
+        lpParameters: PCWSTR(args_wide.as_ptr()),
+        lpDirectory: PCWSTR(dir_wide.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
     };
-    let code = res.0 as isize;
-    if code <= 32 {
-        return Err(format!(
-            "管理员重启被取消或失败 (ShellExecuteW code={code})"
-        ));
+
+    unsafe { ShellExecuteExW(&mut sei) }
+        .map_err(|e| format!("管理员授权请求未完成（可能已取消 UAC）: {e}"))?;
+
+    if sei.hProcess.is_invalid() || sei.hProcess.0.is_null() {
+        // With SEE_MASK_NOCLOSEPROCESS a newly created process MUST return hProcess. A null handle
+        // means ShellExecuteExW did not launch a new process — never shut down the current daemon.
+        return Err("系统未创建管理员子进程，已保持当前实例继续运行".to_string());
     }
+    let proc_guard = OwnedWinHandle::from_win32(sei.hProcess)
+        .map_err(|e| format!("封装新进程句柄失败: {e}"))?;
+    info!(
+        child_pid = unsafe { windows::Win32::System::Threading::GetProcessId(proc_guard.as_win32()) },
+        elevated_parent = is_current_process_elevated(),
+        "verified elevated restart process created"
+    );
     Ok(())
 }
+
+use std::os::windows::ffi::OsStrExt as _OsStrExtForLaunch;
 
 struct DaemonInit {
     ctx: Arc<DaemonContext>,
@@ -1141,7 +1426,7 @@ struct DaemonInit {
     overlay_event_rx: crossbeam_channel::Receiver<OverlayEvent>,
 }
 
-fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
+fn init_daemon_context(embedded_mode: bool, start_minimized: bool) -> Result<DaemonInit, i32> {
     let config_path = AppConfig::default_config_path();
     let mut config = match AppConfig::load_from(&config_path) {
         Ok(cfg) => cfg,
@@ -1196,7 +1481,13 @@ fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
         }
     };
 
+    let start_in_tray_idle = start_minimized && config.general.idle_sleep_enabled;
     let mut sensor_engine = SensorEngine::new(SensorEngineConfig::from_app_config(&config));
+    if start_in_tray_idle {
+        // Preset TrayIdle before starting the sensor worker so cold minimized launches never
+        // execute an initial DesktopVisible poll that maps nvml.dll/nvapi64.dll/PDH.
+        sensor_engine.set_power_mode(PowerMode::TrayIdle);
+    }
     if let Err(err) = sensor_engine.start() {
         warn!(error = %err, "failed to start SensorEngine worker thread");
     }
@@ -1205,6 +1496,9 @@ fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
     let tracker = Arc::new(Mutex::new(FpsTracker::new()));
     let etw_engine = EtwFpsEngine::start(Arc::clone(&tracker));
     let initial_etw_status = etw_engine.wait_until_initialized(Duration::from_millis(250));
+    if start_in_tray_idle {
+        let _ = etw_engine.set_idle_mode(true);
+    }
     sensors.update_etw_status(initial_etw_status);
 
     let (session_event_tx, session_event_rx) = unbounded::<SessionEvent>();
@@ -1219,7 +1513,10 @@ fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
             enable_mouse_raw_input: true,
         },
     ) {
-        Ok(ctrl) => Some(ctrl),
+        Ok(ctrl) => {
+            ctrl.set_benchmark_hotkey(config.benchmark.hotkey_benchmark.clone());
+            Some(ctrl)
+        }
         Err(err) => {
             warn!(error = %err, "failed to start overlay controller; continuing headless");
             None
@@ -1254,6 +1551,12 @@ fn init_daemon_context(embedded_mode: bool) -> Result<DaemonInit, i32> {
         etw: Mutex::new(Some(etw_engine)),
         sessions: Mutex::new(session_manager),
         active_db_session: Mutex::new(None),
+        active_session_is_heuristic: AtomicBool::new(false),
+        active_session_frame_samples: AtomicU64::new(0),
+        active_profile_exe: Mutex::new(None),
+        benchmark: Mutex::new(None),
+        last_alert_notify_at: Mutex::new(None),
+        tray_tooltip_text: Mutex::new(String::new()),
         pinned_target: Mutex::new(None),
         overlay: Mutex::new(overlay_controller),
         weather: Mutex::new(weather_ctrl),
@@ -1362,7 +1665,7 @@ impl EmbeddedDaemon {
 }
 
 pub fn start_embedded_daemon() -> Result<EmbeddedDaemon, i32> {
-    let init = init_daemon_context(true)?;
+    let init = init_daemon_context(true, false)?;
     let (ipc_server, loop_handle) = start_ipc_and_loop(
         &init.ctx,
         &init.shutdown,
@@ -1388,7 +1691,7 @@ pub fn start_embedded_daemon() -> Result<EmbeddedDaemon, i32> {
 }
 
 pub fn run_daemon(start_minimized: bool) -> i32 {
-    let init = match init_daemon_context(false) {
+    let init = match init_daemon_context(false, start_minimized) {
         Ok(i) => i,
         Err(code) => return code,
     };
@@ -1427,6 +1730,12 @@ pub fn run_daemon(start_minimized: bool) -> i32 {
                 TrayAction::ToggleOverlayLock => {
                     ctx_tray.apply_overlay_only(|c| c.overlay.locked = !c.overlay.locked);
                 }
+                TrayAction::SetPreset(preset) => {
+                    ctx_tray.apply_overlay_only(|c| c.overlay.preset = preset);
+                }
+                TrayAction::ToggleBenchmark => {
+                    ctx_tray.toggle_benchmark();
+                }
                 TrayAction::ToggleAutostart => {
                     let target = !autostart::is_enabled();
                     let delay = ctx_tray.config.load().general.autostart_delay_secs;
@@ -1441,8 +1750,13 @@ pub fn run_daemon(start_minimized: bool) -> i32 {
                     }
                 }
                 TrayAction::ElevateRestart => {
-                    if launch_elevated_self(true).is_ok() {
-                        ctx_tray.request_shutdown();
+                    if ctx_tray.is_elevated {
+                        let _ = ctx_tray.spawn_or_show_ui(false);
+                    } else {
+                        match launch_elevated_self(true) {
+                            Ok(()) => ctx_tray.request_shutdown(),
+                            Err(err) => warn!(error = %err, "tray elevate restart failed; keeping current instance"),
+                        }
                     }
                 }
                 TrayAction::Quit => ctx_tray.request_shutdown(),
@@ -1505,8 +1819,22 @@ pub fn run_daemon(start_minimized: bool) -> i32 {
                         &cfg.overlay,
                         autostart::is_enabled(),
                         in_game,
+                        ctx.is_benchmark_active(),
                         is_elevated,
                     );
+                }
+                continue;
+            }
+            if msg.message == WM_APP_SYNC_TOOLTIP {
+                if let Some(ref tray_ctrl) = tray {
+                    let tip = ctx
+                        .tray_tooltip_text
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if !tip.is_empty() {
+                        tray_ctrl.update_tooltip(&tip);
+                    }
                 }
                 continue;
             }
@@ -1533,12 +1861,15 @@ fn daemon_background_loop(
     session_event_rx: crossbeam_channel::Receiver<SessionEvent>,
     overlay_event_rx: crossbeam_channel::Receiver<OverlayEvent>,
 ) {
-    let timer = HighResTimer::new().ok();
+    let mut timer: Option<HighResTimer> = None;
     let mut last_scan = Instant::now() - GAME_SCAN_INTERVAL;
     let mut last_etw_health = Instant::now() - ETW_HEALTH_INTERVAL;
     let mut last_sample_write = Instant::now() - Duration::from_secs(10);
+    let mut last_tray_tooltip = Instant::now() - TRAY_TOOLTIP_INTERVAL;
     let mut last_proc_snapshot = Instant::now();
     let mut last_session_sample_count: u64 = 0;
+    let mut idle_entered_at: Option<Instant> = None;
+    let mut deep_idle_entered = false;
     let mut heuristic_state = HeuristicAutoDetectState::new();
     let mut mouse_window = TimestampMouseWindow::default();
 
@@ -1563,6 +1894,9 @@ fn daemon_background_loop(
                     ctx.apply_overlay_only(|c| {
                         c.overlay.preset = next_overlay_preset(c.overlay.preset);
                     });
+                }
+                OverlayEvent::ToggleBenchmark => {
+                    ctx.toggle_benchmark();
                 }
                 OverlayEvent::PositionDragged { offset_x, offset_y } => {
                     ctx.apply_overlay_only(|c| {
@@ -1592,13 +1926,11 @@ fn daemon_background_loop(
         let cfg = ctx.config.load();
         let ui_recent = ctx.has_recent_ui_activity();
 
-        // `preview_mode` ironclad rule: force off immediately on UI disconnect (>5s) or real game.
-        let has_real_game = active_info.as_ref().is_some_and(|s| !s.is_mock);
-        if cfg.overlay.preview_mode && (!ui_recent || has_real_game) {
-            info!(
-                ui_recent,
-                has_real_game, "auto-disabling runtime overlay preview_mode"
-            );
+        // Preview auto-hides only when the requesting UI disconnects (>5s). It must NOT be cancelled
+        // by heuristic/non-mock background "game" sessions (e.g. WeChat/Weixin windows), which used
+        // to make clicking Preview look like it did nothing.
+        if cfg.overlay.preview_mode && !ui_recent {
+            info!(ui_recent, "auto-disabling runtime overlay preview_mode after UI disconnect");
             ctx.set_preview_runtime(false);
         } else if !ui_recent && ctx.mock_forced_preview.swap(false, Ordering::AcqRel) {
             if let Some(overlay) = ctx.overlay.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1617,9 +1949,35 @@ fn daemon_background_loop(
         let is_etw_active = matches!(etw_status, EtwStatus::Active);
         ctx.sensors.update_etw_status(etw_status);
 
-        // Periodically refresh ETW health counters and publish into shared snapshot.
         let now_instant = Instant::now();
-        if now_instant.duration_since(last_etw_health) >= ETW_HEALTH_INTERVAL {
+        let session_active = active_info.is_some();
+        let is_tray_idle = !session_active && !ui_recent && cfg.general.idle_sleep_enabled;
+
+        // Dynamically toggle ETW flush timer between 500ms (idle) and 10ms (active).
+        if let Some(etw) = ctx.etw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = etw.set_idle_mode(is_tray_idle);
+        }
+
+        // Deep TrayIdle state machine: release idle handles & trim WS after 30s continuous idle.
+        if is_tray_idle {
+            let entered = *idle_entered_at.get_or_insert(now_instant);
+            if !deep_idle_entered && now_instant.duration_since(entered) >= DEEP_IDLE_AFTER {
+                let trimmed = ctx.sensors.enter_deep_idle();
+                deep_idle_entered = true;
+                debug!(trimmed, "entered deep TrayIdle mode after 30s continuous idle");
+            }
+            // Drop HighResTimer while idle so the loop sleeps without timer resolution overhead.
+            timer = None;
+        } else {
+            idle_entered_at = None;
+            deep_idle_entered = false;
+        }
+
+        // Periodically refresh ETW health counters only when active and not in TrayIdle.
+        if is_etw_active
+            && !is_tray_idle
+            && now_instant.duration_since(last_etw_health) >= ETW_HEALTH_INTERVAL
+        {
             last_etw_health = now_instant;
             let health = ctx
                 .etw
@@ -1632,17 +1990,23 @@ fn daemon_background_loop(
                 })
                 .unwrap_or((0, 0, 0));
             *ctx.etw_health.lock().unwrap_or_else(|e| e.into_inner()) = health;
-            ctx.sensors.snapshot().rcu(|cur| {
-                let mut next = (**cur).clone();
-                next.diagnostics.etw_events_lost = health.0;
-                next.diagnostics.etw_buffers_lost = health.1;
-                next.diagnostics.etw_decode_fallback_count = health.2;
-                next
-            });
+            let cur = ctx.sensors.latest();
+            if cur.diagnostics.etw_events_lost != health.0
+                || cur.diagnostics.etw_buffers_lost != health.1
+                || cur.diagnostics.etw_decode_fallback_count != health.2
+            {
+                ctx.sensors.snapshot().rcu(|cur| {
+                    let mut next = (**cur).clone();
+                    next.diagnostics.etw_events_lost = health.0;
+                    next.diagnostics.etw_buffers_lost = health.1;
+                    next.diagnostics.etw_decode_fallback_count = health.2;
+                    next
+                });
+            }
         }
 
         // 4. PowerMode switching.
-        let next_mode = if active_info.is_some() {
+        let next_mode = if session_active {
             PowerMode::InGameOverlay
         } else if ui_recent {
             PowerMode::DesktopVisible
@@ -1654,6 +2018,7 @@ fn daemon_background_loop(
         ctx.sensors.set_power_mode(next_mode);
 
         // 5. Push FPS snapshot, feed session histogram & record game samples.
+        let mut active_fps_for_alert: Option<FpsMetrics> = None;
         if let Some(mut info) = active_info {
             let current_db_id = ctx
                 .active_db_session
@@ -1664,6 +2029,10 @@ fn daemon_background_loop(
                 .unwrap_or(info.session_id);
             info.session_id = current_db_id;
             ctx.sensors.update_active_session(Some(info.clone()));
+            if is_active_heuristic {
+                ctx.active_session_is_heuristic
+                    .store(true, Ordering::Release);
+            }
 
             let latest_snap = ctx.sensors.latest();
             let (fps_metrics, drained_dts) = if info.is_mock && info.pid == 0 {
@@ -1682,6 +2051,38 @@ fn daemon_background_loop(
                 (m, drained)
             };
 
+            if !drained_dts.is_empty() {
+                ctx.active_session_frame_samples
+                    .fetch_add(drained_dts.len() as u64, Ordering::Relaxed);
+            } else if fps_metrics.fps > 0.0 {
+                ctx.active_session_frame_samples
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+
+            // Advance active benchmark capture machine.
+            let bench_expired = {
+                let mut guard = ctx.benchmark.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cap) = guard.as_mut() {
+                    if cap.is_active() {
+                        cap.push_frame_times_ms(&drained_dts);
+                        if cap.is_expired(now_instant) {
+                            true
+                        } else {
+                            let st = cap.status(now_instant);
+                            ctx.sensors.update_benchmark(st);
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if bench_expired {
+                let _ = ctx.stop_benchmark(true, Some(current_db_id));
+            }
+
             let has_recent_present = !drained_dts.is_empty()
                 || fps_metrics.fps > 0.0
                 || fps_metrics.sample_count > last_session_sample_count;
@@ -1699,6 +2100,7 @@ fn daemon_background_loop(
                 );
             }
             ctx.sensors.update_fps(fps_metrics.clone());
+            active_fps_for_alert = Some(fps_metrics.clone());
 
             if is_active_heuristic
                 && heuristic_state.should_end_idle_heuristic(true, has_recent_present, now_instant)
@@ -1784,7 +2186,7 @@ fn daemon_background_loop(
                 mouse_polling_hz: mouse_hz,
                 ..Default::default()
             };
-            if is_etw_active {
+            if is_etw_active && (ui_recent || cfg.overlay.preview_mode) {
                 if let Some((_fg_hwnd, fg_pid)) = query_foreground_presenting_pid() {
                     let self_pid = std::process::id();
                     if fg_pid != self_pid {
@@ -1819,7 +2221,12 @@ fn daemon_background_loop(
                 ctx.sensors.update_fps(next_fps);
             }
             // 6. Periodically scan exact whitelist, then heuristic foreground 3D auto-detect.
-            if now_instant.duration_since(last_scan) >= GAME_SCAN_INTERVAL {
+            let scan_interval = if is_tray_idle {
+                GAME_SCAN_IDLE_INTERVAL
+            } else {
+                GAME_SCAN_INTERVAL
+            };
+            if now_instant.duration_since(last_scan) >= scan_interval {
                 last_scan = now_instant;
                 let tracker_guard = ctx.tracker.lock().unwrap_or_else(|e| e.into_inner());
                 let started = {
@@ -1849,13 +2256,81 @@ fn daemon_background_loop(
             }
         }
 
-        let wait_dur = Duration::from_millis(500);
-        if let Some(ref t) = timer {
-            if t.sleep_or_cancel(wait_dur, &cancel).unwrap_or(false) {
+        // 7. Evaluate hardware overheat & low-FPS alerts (always silent when TrayIdle).
+        if !is_tray_idle {
+            let latest_for_alerts = ctx.sensors.latest();
+            let alerts = evaluate_alerts(
+                &cfg.alerts,
+                &latest_for_alerts,
+                session_active,
+                active_fps_for_alert.as_ref(),
+            );
+            ctx.sensors.update_alerts(alerts.clone());
+
+            if cfg.alerts.tray_notify && alerts.any() {
+                let cooldown = Duration::from_secs(u64::from(cfg.alerts.cooldown_secs));
+                let should_notify = {
+                    let mut last_notify = ctx
+                        .last_alert_notify_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let due = last_notify.is_none_or(|t| now_instant.duration_since(t) >= cooldown);
+                    if due {
+                        *last_notify = Some(now_instant);
+                    }
+                    due
+                };
+                if should_notify {
+                    warn!(summary = %alerts.summary, "hardware alert triggered");
+                    let tip = format!("WatchGame 告警 · {}", alerts.summary);
+                    *ctx.tray_tooltip_text
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = tip;
+                    post_window_msg(&ctx.tray_hwnd, WM_APP_SYNC_TOOLTIP);
+                    last_tray_tooltip = now_instant;
+                }
+            }
+
+            // 8. Throttled live tray tooltip summary in DesktopVisible / InGameOverlay modes.
+            if now_instant.duration_since(last_tray_tooltip) >= TRAY_TOOLTIP_INTERVAL {
+                last_tray_tooltip = now_instant;
+                let tip = format_tray_tooltip(&latest_for_alerts, session_active);
+                *ctx.tray_tooltip_text
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = tip;
+                post_window_msg(&ctx.tray_hwnd, WM_APP_SYNC_TOOLTIP);
+            }
+        }
+
+        // Deep TrayIdle uses plain wait_timeout(2000ms) with zero HighResTimer; active modes use
+        // HighResTimer unless audio compatibility mode disables it.
+        if is_tray_idle {
+            if cancel.wait_timeout(Duration::from_millis(2000)) {
                 break;
             }
-        } else if cancel.wait_timeout(wait_dur) {
-            break;
+        } else {
+            let wait_dur = if session_active || ui_recent {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(1000)
+            };
+            if !cfg.sensors.audio_compat_timer_mode {
+                if timer.is_none() {
+                    timer = HighResTimer::new().ok();
+                }
+                if let Some(ref t) = timer {
+                    if t.sleep_or_cancel(wait_dur, &cancel).unwrap_or(false) {
+                        break;
+                    }
+                } else if cancel.wait_timeout(wait_dur) {
+                    break;
+                }
+            } else {
+                timer = None;
+                if cancel.wait_timeout(wait_dur) {
+                    break;
+                }
+            }
         }
     }
 
@@ -1867,6 +2342,130 @@ fn daemon_background_loop(
         .stop_active_session(SessionEndReason::AppShutdown);
     ctx.handle_session_events(&session_event_rx);
     debug!("daemon background loop exited");
+}
+
+fn evaluate_alerts(
+    cfg: &wg_core::config::AlertConfig,
+    snap: &wg_core::model::MetricsSnapshot,
+    session_active: bool,
+    fps_opt: Option<&FpsMetrics>,
+) -> AlertState {
+    if !cfg.enabled {
+        return AlertState::default();
+    }
+    let cpu_overheat = snap
+        .cpu
+        .temp_c
+        .is_some_and(|t| t.is_finite() && t >= cfg.cpu_temp_threshold_c);
+    let gpu = snap
+        .gpus
+        .iter()
+        .find(|g| !g.is_virtual)
+        .or_else(|| snap.gpus.first());
+    let gpu_overheat = gpu
+        .and_then(|g| g.temp_c)
+        .is_some_and(|t| t.is_finite() && t >= cfg.gpu_temp_threshold_c);
+    let low_fps = session_active
+        && cfg.low_fps_threshold > 0.0
+        && fps_opt.is_some_and(|f| f.sample_count > 0 && f.fps.is_finite() && f.fps > 0.0 && f.fps < cfg.low_fps_threshold);
+
+    let mut parts = Vec::new();
+    if cpu_overheat {
+        if let Some(t) = snap.cpu.temp_c {
+            parts.push(format!("CPU {t:.0}°C"));
+        }
+    }
+    if gpu_overheat {
+        if let Some(t) = gpu.and_then(|g| g.temp_c) {
+            parts.push(format!("GPU {t:.0}°C"));
+        }
+    }
+    if low_fps {
+        if let Some(f) = fps_opt {
+            parts.push(format!("帧率 {:.0} FPS", f.fps));
+        }
+    }
+    AlertState {
+        cpu_overheat,
+        gpu_overheat,
+        low_fps,
+        summary: parts.join(" · "),
+    }
+}
+
+fn format_tray_tooltip(snap: &wg_core::model::MetricsSnapshot, session_active: bool) -> String {
+    let cpu_t = snap
+        .cpu
+        .temp_c
+        .map(|t| format!(" {t:.0}°C"))
+        .unwrap_or_default();
+    let cpu_part = format!("CPU {:.0}%{cpu_t}", snap.cpu.total_usage_pct);
+    let mut parts = vec![cpu_part];
+    if let Some(g) = snap
+        .gpus
+        .iter()
+        .find(|g| !g.is_virtual)
+        .or_else(|| snap.gpus.first())
+    {
+        let gt = g.temp_c.map(|t| format!(" {t:.0}°C")).unwrap_or_default();
+        parts.push(format!("GPU {:.0}%{gt}", g.usage_pct));
+    }
+    if session_active && snap.fps.fps > 0.0 {
+        parts.push(format!("{:.0} FPS", snap.fps.fps));
+    }
+    if snap.benchmark.active {
+        parts.push(format!("REC {:.0}s", snap.benchmark.elapsed_secs));
+    }
+    format!("WatchGame · {}", parts.join(" | "))
+}
+
+fn read_recent_log_lines(max_lines: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let log_dir = AppConfig::default_data_dir().join("logs");
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let Ok(entries) = std::fs::read_dir(&log_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(bool, std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().to_string();
+            if !name.contains(".log") {
+                return None;
+            }
+            let is_today = name.contains(&today);
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((is_today, mtime, path))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let Some((_, _, chosen)) = candidates.into_iter().next() else {
+        return Vec::new();
+    };
+    let Ok(mut file) = std::fs::File::open(chosen) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > DIAGNOSTICS_LOG_READ_CAP_BYTES {
+        let _ = file.seek(SeekFrom::Start(len - DIAGNOSTICS_LOG_READ_CAP_BYTES));
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+    if lines.len() > max_lines {
+        lines.drain(..lines.len() - max_lines);
+    }
+    lines
 }
 
 #[cfg(test)]

@@ -1,13 +1,13 @@
 use std::collections::VecDeque;
 
-use eframe::egui::{self, Color32, Margin, RichText, ScrollArea, Ui, Vec2};
+use eframe::egui::{self, Margin, RichText, ScrollArea, Ui, Vec2};
 use wg_core::model::{EtwStatus, MetricsSnapshot};
 
-use super::charts::{draw_core_bars, draw_frametime_chart, draw_sparkline};
+use super::charts::{draw_core_bars, draw_frametime_chart, draw_sparkline, SparklineMeta};
 use super::client::UiCmd;
 use super::theme::{
     bold_font, format_duration, format_speed_kb, fps_color, mono_font, regular_font, temp_colors,
-    MiuixPalette, FPS_HERO_H, OVERVIEW_BOTTOM_CARD_H, OVERVIEW_TOP_CARD_H,
+    FPS_HERO_H, OVERVIEW_BOTTOM_CARD_H, OVERVIEW_TOP_CARD_H,
 };
 use super::widgets::{
     miuix_badge, miuix_button, miuix_card, miuix_card_min_height, miuix_compact_metric,
@@ -81,7 +81,6 @@ impl OverviewPage {
     }
 
     pub fn render(&self, ui: &mut Ui, ctx: &mut UiViewCtx<'_>) {
-        let p = ctx.palette;
         let snap = &ctx.state.snapshot;
         let in_game = Self::is_in_game_view(snap);
         let avail = ui.available_width();
@@ -120,19 +119,19 @@ impl OverviewPage {
         ui.add_space(10.0);
 
         let bottom_h = if in_game {
-            210.0
+            232.0
         } else {
             OVERVIEW_BOTTOM_CARD_H
         };
         if avail >= 720.0 {
             ui.columns(2, |cols| {
-                self.render_pe_cores_card(&mut cols[0], p, snap, bottom_h);
-                self.render_disk_net_card(&mut cols[1], p, snap, &disk_slice, &net_slice, bottom_h);
+                self.render_pe_cores_card(&mut cols[0], ctx, bottom_h);
+                self.render_disk_net_card(&mut cols[1], ctx, &disk_slice, &net_slice, bottom_h);
             });
         } else {
-            self.render_pe_cores_card(ui, p, snap, bottom_h);
+            self.render_pe_cores_card(ui, ctx, bottom_h);
             ui.add_space(10.0);
-            self.render_disk_net_card(ui, p, snap, &disk_slice, &net_slice, bottom_h);
+            self.render_disk_net_card(ui, ctx, &disk_slice, &net_slice, bottom_h);
         }
     }
 
@@ -177,6 +176,15 @@ impl OverviewPage {
                 };
                 miuix_status_chip(ui, label, dot, fg, bg);
                 miuix_source_badge(ui, p, "ETW");
+                if snap.alerts.any() {
+                    miuix_status_chip(
+                        ui,
+                        &format!("告警 · {}", snap.alerts.summary),
+                        p.status_danger,
+                        p.status_danger_text,
+                        p.status_danger_soft,
+                    );
+                }
                 if ctx.draft_config.reports.show_weather_location {
                     if let Some(ref w) = snap.weather {
                         miuix_badge(
@@ -190,6 +198,28 @@ impl OverviewPage {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    if snap.benchmark.active {
+                        if miuix_button(
+                            ui,
+                            p,
+                            &format!("REC {:.0}s · 停止", snap.benchmark.elapsed_secs),
+                            Vec2::new(112.0, 24.0),
+                            ButtonTone::DangerSolid,
+                            ButtonShape::Pill,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            ctx.client.send(UiCmd::StopBenchmark);
+                        }
+                    } else if let Some(ref res) = snap.benchmark.last_result {
+                        miuix_badge(
+                            ui,
+                            &format!("上次录帧 {:.0} FPS", res.avg_fps),
+                            p.primary_text,
+                            p.primary_soft,
+                        );
+                    }
                     miuix_badge(
                         ui,
                         &format!("采样 {}ms", ctx.draft_config.general.sample_interval_ms),
@@ -236,6 +266,15 @@ impl OverviewPage {
                 if let Some(hz) = snap.fps.mouse_polling_hz {
                     miuix_badge(ui, &format!("鼠标 {hz}Hz"), p.text_secondary, p.bg_elevated);
                 }
+                if snap.alerts.any() {
+                    miuix_status_chip(
+                        ui,
+                        &format!("告警 · {}", snap.alerts.summary),
+                        p.status_danger,
+                        p.status_danger_text,
+                        p.status_danger_soft,
+                    );
+                }
                 if ctx.draft_config.reports.show_weather_location {
                     if let Some(ref w) = snap.weather {
                         miuix_badge(
@@ -248,6 +287,7 @@ impl OverviewPage {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if miuix_button(
                         ui,
                         p,
@@ -260,6 +300,34 @@ impl OverviewPage {
                     .clicked()
                     {
                         ctx.client.send(UiCmd::ResetFpsLows);
+                    }
+                    if snap.benchmark.active {
+                        if miuix_button(
+                            ui,
+                            p,
+                            &format!("REC {:.0}s · 停止", snap.benchmark.elapsed_secs),
+                            Vec2::new(112.0, 24.0),
+                            ButtonTone::DangerSolid,
+                            ButtonShape::Pill,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            ctx.client.send(UiCmd::StopBenchmark);
+                        }
+                    } else if miuix_button(
+                        ui,
+                        p,
+                        "开始录帧",
+                        Vec2::new(74.0, 24.0),
+                        ButtonTone::Tonal,
+                        ButtonShape::Pill,
+                        snap.active_session.is_some(),
+                    )
+                    .on_hover_text("录制当前游戏帧时间基准（1% Low / P95 / P99 / 4区间直方图）")
+                    .clicked()
+                    {
+                        ctx.client.send(UiCmd::StartBenchmark(None));
                     }
                 });
             });
@@ -421,13 +489,26 @@ impl OverviewPage {
                 });
             });
 
-            draw_sparkline(ui, p, history, p.primary_accent, 100.0, 58.0);
+            draw_sparkline(
+                ui,
+                p,
+                history,
+                p.primary_accent,
+                100.0,
+                58.0,
+                Some(SparklineMeta {
+                    label: "CPU 占用",
+                    unit: "%",
+                    decimals: 1,
+                    sample_interval_ms: ctx.draft_config.general.sample_interval_ms,
+                }),
+            );
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
                 let pwr = cpu
                     .power_w
-                    .map(|w| format!("功耗 {w:.1}W"))
+                    .map(|w| format!("功耗 {w:.0}W"))
                     .unwrap_or_else(|| "功耗 --".into());
                 let clk = if cpu.avg_clock_mhz > 0.0 {
                     format!("均频 {:.2}G", cpu.avg_clock_mhz / 1000.0)
@@ -511,13 +592,26 @@ impl OverviewPage {
                     });
                 });
 
-                draw_sparkline(ui, p, history, p.status_ok, 100.0, 58.0);
+                draw_sparkline(
+                    ui,
+                    p,
+                    history,
+                    p.status_ok,
+                    100.0,
+                    58.0,
+                    Some(SparklineMeta {
+                        label: "GPU 占用",
+                        unit: "%",
+                        decimals: 0,
+                        sample_interval_ms: ctx.draft_config.general.sample_interval_ms,
+                    }),
+                );
                 ui.add_space(4.0);
 
                 ui.horizontal(|ui| {
                     let vram_txt = if g.vram_total_mb > 0.0 {
                         format!(
-                            "显存 {:.1}/{:.0}G",
+                            "显存 {:.1}/{:.1} GB",
                             g.vram_used_mb / 1024.0,
                             g.vram_total_mb / 1024.0
                         )
@@ -551,7 +645,7 @@ impl OverviewPage {
                         .font(mono_font(22.0))
                         .color(p.text_tertiary),
                 );
-                draw_sparkline(ui, p, &[], p.status_ok, 100.0, 58.0);
+                draw_sparkline(ui, p, &[], p.status_ok, 100.0, 58.0, None);
                 ui.label(
                     RichText::new("未检测到物理 GPU")
                         .font(regular_font(11.0))
@@ -596,7 +690,7 @@ impl OverviewPage {
                     RichText::new(format!("{:.1} GB", mem.used_mb / 1024.0))
                         .font(mono_font(22.0))
                         .strong()
-                        .color(Color32::from_rgb(0xEC, 0x48, 0x99)),
+                        .color(p.ram_accent),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
@@ -611,8 +705,20 @@ impl OverviewPage {
                 });
             });
 
-            let ram_col = Color32::from_rgb(0xF4, 0x72, 0xB6);
-            draw_sparkline(ui, p, history, ram_col, 100.0, 58.0);
+            draw_sparkline(
+                ui,
+                p,
+                history,
+                p.ram_accent,
+                100.0,
+                58.0,
+                Some(SparklineMeta {
+                    label: "内存占用",
+                    unit: "%",
+                    decimals: 1,
+                    sample_interval_ms: ctx.draft_config.general.sample_interval_ms,
+                }),
+            );
             ui.add_space(4.0);
 
             if in_game {
@@ -622,11 +728,11 @@ impl OverviewPage {
                         ui,
                         p,
                         ratio,
-                        Color32::from_rgb(0xA8, 0x55, 0xF7),
+                        p.compare_b_accent,
                         6.0,
                         Some("VRAM"),
                         Some(&format!(
-                            "{:.1}/{:.0}G ({:.0}%)",
+                            "{:.1}/{:.1} GB ({:.0}%)",
                             g.vram_used_mb / 1024.0,
                             g.vram_total_mb / 1024.0,
                             ratio * 100.0
@@ -638,7 +744,7 @@ impl OverviewPage {
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "可用 {:.1}G · 提交 {:.1}/{:.1}G",
+                        "可用 {:.1} GB · 提交 {:.1}/{:.1} GB",
                         mem.available_mb / 1024.0,
                         mem.commit_used_mb / 1024.0,
                         mem.commit_total_mb / 1024.0
@@ -654,12 +760,12 @@ impl OverviewPage {
     fn render_pe_cores_card(
         &self,
         ui: &mut Ui,
-        p: &MiuixPalette,
-        snap: &MetricsSnapshot,
+        ctx: &UiViewCtx<'_>,
         min_h: f32,
     ) {
-        let cpu = &snap.cpu;
-        let bar_h = (min_h - 116.0).clamp(96.0, 130.0);
+        let p = ctx.palette;
+        let cpu = &ctx.state.snapshot.cpu;
+        let bar_h = (min_h - 126.0).clamp(96.0, 128.0);
 
         miuix_card_min_height(ui, p, Margin::same(14), min_h, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -668,7 +774,12 @@ impl OverviewPage {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     if !cpu.temp_source.is_empty() {
-                        miuix_source_badge(ui, p, &cpu.temp_source);
+                        let short_src = if cpu.temp_source.contains("ACPI Thermal Zone") {
+                            "ACPI 回退"
+                        } else {
+                            cpu.temp_source.as_str()
+                        };
+                        miuix_source_badge(ui, p, short_src).on_hover_text(&cpu.temp_source);
                     }
                     miuix_badge(
                         ui,
@@ -702,7 +813,7 @@ impl OverviewPage {
                 miuix_status_chip(ui, &p_txt, p.p_core_accent, p.p_core_text, p.p_core_soft);
                 miuix_status_chip(ui, &e_txt, p.e_core_accent, p.e_core_text, p.e_core_soft);
                 if let Some(w) = cpu.power_w {
-                    miuix_badge(ui, &format!("{w:.1}W"), p.status_warn_text, p.status_warn_soft);
+                    miuix_badge(ui, &format!("{w:.0}W"), p.status_warn_text, p.status_warn_soft);
                 }
             });
 
@@ -732,10 +843,11 @@ impl OverviewPage {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(t_pct) = cpu.time_usage_pct {
                         ui.label(
-                            RichText::new(format!("NT Time {t_pct:.1}%"))
+                            RichText::new(format!("时间占比 {t_pct:.1}%"))
                                 .font(mono_font(10.0))
                                 .color(p.text_tertiary),
-                        );
+                        )
+                        .on_hover_text("OS % Processor Time（传统口径），与主读数 % Processor Utility（超频归一化）对照");
                     }
                 });
             });
@@ -745,14 +857,26 @@ impl OverviewPage {
     fn render_disk_net_card(
         &self,
         ui: &mut Ui,
-        p: &MiuixPalette,
-        snap: &MetricsSnapshot,
+        ctx: &UiViewCtx<'_>,
         disk_slice: &[f32],
         net_slice: &[f32],
         min_h: f32,
     ) {
+        let p = ctx.palette;
+        let snap = &ctx.state.snapshot;
+        let interval_ms = ctx.draft_config.general.sample_interval_ms;
+
+        let (disk_scroll_h, spark_h) = if min_h < 250.0 {
+            (58.0, 26.0)
+        } else {
+            (72.0, 30.0)
+        };
+
         miuix_card_min_height(ui, p, Margin::same(14), min_h, |ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
+            // Keep compact vertical spacing & row min-height so disk list + 2 sparklines never
+            // overflow `min_h` past the adjacent P/E cores card (V-08).
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().interact_size.y = 18.0;
             ui.horizontal(|ui| {
                 miuix_section_header(ui, p, "磁盘吞吐与网络 IO", None);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -762,7 +886,7 @@ impl OverviewPage {
 
             ScrollArea::vertical()
                 .id_salt("overview_disk_scroll")
-                .max_height(70.0)
+                .max_height(disk_scroll_h)
                 .show(ui, |ui| {
                     if snap.disks.is_empty() {
                         miuix_inset_box(ui, p, Margin::same(8), |ui| {
@@ -804,12 +928,10 @@ impl OverviewPage {
                                 Some(&format!("{label}{temp_str}")),
                                 Some(&right),
                             );
-                            ui.add_space(2.0);
                         }
                     }
                 });
 
-            let disk_orange = Color32::from_rgb(0xFB, 0x92, 0x3C);
             let disk_now: f32 = snap
                 .disks
                 .iter()
@@ -831,11 +953,24 @@ impl OverviewPage {
                     ui.label(
                         RichText::new(txt)
                             .font(mono_font(10.0))
-                            .color(disk_orange),
+                            .color(p.disk_accent),
                     );
                 });
             });
-            draw_sparkline(ui, p, disk_slice, disk_orange, 0.0, 22.0);
+            draw_sparkline(
+                ui,
+                p,
+                disk_slice,
+                p.disk_accent,
+                0.0,
+                spark_h,
+                Some(SparklineMeta {
+                    label: "磁盘吞吐",
+                    unit: "MB/s",
+                    decimals: 1,
+                    sample_interval_ms: interval_ms,
+                }),
+            );
             miuix_divider(ui, p, 0.0);
 
             if let Some(n) = snap.network.first() {
@@ -849,16 +984,18 @@ impl OverviewPage {
                         .truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let total_down: f32 = snap.network.iter().map(|x| x.download_kb_s).sum();
                         let total_up: f32 = snap.network.iter().map(|x| x.upload_kb_s).sum();
                         ui.label(
-                            RichText::new(format!(
-                                "↓{}  ↑{}",
-                                format_speed_kb(total_down),
-                                format_speed_kb(total_up)
-                            ))
-                            .font(mono_font(10.5))
-                            .color(p.primary_text),
+                            RichText::new(format!("↑ {}", format_speed_kb(total_up)))
+                                .font(mono_font(10.5))
+                                .color(p.status_ok_text),
+                        );
+                        ui.label(
+                            RichText::new(format!("↓ {}", format_speed_kb(total_down)))
+                                .font(mono_font(10.5))
+                                .color(p.primary_text),
                         );
                     });
                 });
@@ -869,7 +1006,20 @@ impl OverviewPage {
                         .color(p.text_tertiary),
                 );
             }
-            draw_sparkline(ui, p, net_slice, p.primary_accent, 0.0, 28.0);
+            draw_sparkline(
+                ui,
+                p,
+                net_slice,
+                p.primary_accent,
+                0.0,
+                spark_h,
+                Some(SparklineMeta {
+                    label: "网络下行",
+                    unit: "KB/s",
+                    decimals: 0,
+                    sample_interval_ms: interval_ms,
+                }),
+            );
         });
     }
 }

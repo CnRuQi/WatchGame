@@ -35,6 +35,7 @@ pub struct SelfDiagnosticsCollector {
     handle_baseline: Option<u32>,
     prev_proc_time: Option<(u64, Instant)>,
     history: VecDeque<DiagPoint>,
+    idle_sleep_enabled: bool,
 }
 
 impl Default for SelfDiagnosticsCollector {
@@ -61,6 +62,7 @@ impl SelfDiagnosticsCollector {
             handle_baseline: None,
             prev_proc_time: None,
             history: VecDeque::with_capacity(DIAG_HISTORY_CAP),
+            idle_sleep_enabled: true,
         }
     }
 
@@ -171,11 +173,21 @@ impl MetricSource for SelfDiagnosticsCollector {
         match mode {
             PowerMode::DesktopVisible => Some(Duration::ZERO),
             PowerMode::InGameOverlay => Some(Duration::from_secs(2)),
-            PowerMode::TrayIdle => Some(Duration::from_secs(10)),
+            PowerMode::TrayIdle => {
+                if self.idle_sleep_enabled {
+                    None
+                } else {
+                    Some(Duration::from_secs(10))
+                }
+            }
         }
     }
 
     fn refresh(&mut self, _now: Instant, _mode: PowerMode, snapshot: &mut MetricsSnapshot) {
         snapshot.diagnostics = self.sample();
+    }
+
+    fn update_intervals(&mut self, _slow_interval: Duration, idle_sleep_enabled: bool) {
+        self.idle_sleep_enabled = idle_sleep_enabled;
     }
 }

@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use wg_core::config::AppConfig;
+use wg_core::config::{AppConfig, OverlayPreset};
 use wg_core::handle::open_process_wait_handle;
 use wg_core::ipc::{IpcRequest, IpcResponse};
 use wg_core::model::{
@@ -24,13 +24,20 @@ pub enum UiCmd {
     SetOverlayPreview(bool),
     SetOverlayVisible(bool),
     SetOverlayLocked(bool),
+    #[allow(dead_code)]
+    SetOverlayPreset(OverlayPreset),
+    StartBenchmark(Option<u32>),
+    StopBenchmark,
+    ExportDiagnostics(String),
     ResetFpsLows,
     SetProcessScanActive(bool),
+    SetProcessPollPaused(bool),
     SetStatsPolling(bool),
     SetUpdatePolling(bool),
     RefreshProcesses,
     RefreshSessions,
     LoadSessionDetail(i64),
+    LoadCompareDetail(i64),
     DeleteSession(i64),
     ExportSession {
         session_id: i64,
@@ -66,14 +73,16 @@ pub enum UiCmd {
 pub struct UiSharedState {
     pub connected: bool,
     pub last_error: Option<String>,
-    pub snapshot: MetricsSnapshot,
+    pub snapshot: Arc<MetricsSnapshot>,
     pub config: Option<AppConfig>,
-    pub sessions: Vec<SessionSummary>,
-    pub selected_detail: Option<SessionDetail>,
-    pub top_processes: Vec<ProcessEntry>,
+    pub sessions: Arc<Vec<SessionSummary>>,
+    pub selected_detail: Option<Arc<SessionDetail>>,
+    pub compare_detail: Option<Arc<SessionDetail>>,
+    pub top_processes: Arc<Vec<ProcessEntry>>,
     pub storage_stats: Option<StorageStats>,
     pub cache_summary: Option<CacheSummary>,
     pub last_cleanup_msg: Option<String>,
+    pub last_diag_export: Option<(String, bool)>,
     pub available_fonts: Vec<String>,
     pub connected_monitors: Vec<String>,
     pub update_state: Option<UpdateStateSnapshot>,
@@ -148,11 +157,24 @@ impl UiIpcClient {
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            // Bounded join: never hang window close on a stuck worker thread. Process exit reaps it.
+            let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+            let _ = thread::Builder::new()
+                .name("wg-ui-ipc-join".to_string())
+                .spawn(move || {
+                    let _ = handle.join();
+                    let _ = done_tx.send(());
+                });
+            let _ = done_rx.recv_timeout(Duration::from_millis(1500));
         }
-        let _ = ipc_server::send_request(&IpcRequest::SetOverlayPreview(false), 300);
-        let _ = ipc_server::send_request(&IpcRequest::SetStatsPolling(false), 300);
-        let _ = ipc_server::send_request(&IpcRequest::SetProcessScanActive(false), 300);
+        // Fire best-effort cleanup off the UI thread so window close never blocks on pipe I/O.
+        let _ = thread::Builder::new()
+            .name("wg-ui-exit-cleanup".to_string())
+            .spawn(|| {
+                let _ = ipc_server::send_request(&IpcRequest::SetOverlayPreview(false), 200);
+                let _ = ipc_server::send_request(&IpcRequest::SetStatsPolling(false), 200);
+                let _ = ipc_server::send_request(&IpcRequest::SetProcessScanActive(false), 200);
+            });
     }
 }
 
@@ -182,6 +204,30 @@ fn store_update_state(state: &Arc<Mutex<UiSharedState>>, snap: UpdateStateSnapsh
     changed
 }
 
+fn take_next_cmd(pending: &mut Option<UiCmd>, cmd_rx: &Receiver<UiCmd>) -> Option<UiCmd> {
+    pending.take().or_else(|| cmd_rx.try_recv().ok())
+}
+
+fn drain_pending_cmds<F>(
+    pending: &mut Option<UiCmd>,
+    cmd_rx: &Receiver<UiCmd>,
+    stop: &AtomicBool,
+    mut handle: F,
+) -> bool
+where
+    F: FnMut(UiCmd),
+{
+    let mut handled_any = false;
+    while !stop.load(Ordering::Acquire) {
+        let Some(cmd) = take_next_cmd(pending, cmd_rx) else {
+            break;
+        };
+        handled_any = true;
+        handle(cmd);
+    }
+    handled_any
+}
+
 fn ipc_worker_loop(
     daemon_pid: Option<u32>,
     cmd_rx: Receiver<UiCmd>,
@@ -196,9 +242,11 @@ fn ipc_worker_loop(
     let mut last_stats_poll = Instant::now() - Duration::from_secs(10);
     let mut last_update_poll = Instant::now() - Duration::from_secs(5);
     let mut proc_scan_active = false;
+    let mut proc_poll_paused = false;
     let mut stats_poll_active = false;
     let mut update_poll_active = false;
     let mut update_busy = false;
+    let mut pending_cmd: Option<UiCmd> = None;
 
     while !stop.load(Ordering::Acquire) {
         if let Some(ref handle) = daemon_handle {
@@ -210,9 +258,10 @@ fn ipc_worker_loop(
             }
         }
 
-        let mut dirty = false;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            dirty = true;
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let mut dirty = drain_pending_cmds(&mut pending_cmd, &cmd_rx, &stop, |cmd| {
             match cmd {
                 UiCmd::FetchConfig => {
                     if let Ok(IpcResponse::Config(cfg)) =
@@ -258,14 +307,36 @@ fn ipc_worker_loop(
                 }
                 UiCmd::SetOverlayPreview(on) => {
                     match ipc_server::send_request(&IpcRequest::SetOverlayPreview(on), 1500) {
+                        Ok(IpcResponse::OverlayPreviewState { enabled }) => {
+                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref mut c) = s.config {
+                                c.overlay.preview_mode = enabled;
+                            }
+                            s.config_dirty_sync = true;
+                            s.connected = true;
+                        }
                         Ok(IpcResponse::Ack) => {
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(ref mut c) = s.config {
                                 c.overlay.preview_mode = on;
                             }
                         }
-                        Ok(IpcResponse::Error(e)) => set_toast(&state, e, true),
-                        Err(e) => set_toast(&state, e, true),
+                        Ok(IpcResponse::Error(e)) => {
+                            set_toast(&state, e, true);
+                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref mut c) = s.config {
+                                c.overlay.preview_mode = false;
+                            }
+                            s.config_dirty_sync = true;
+                        }
+                        Err(e) => {
+                            set_toast(&state, e, true);
+                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref mut c) = s.config {
+                                c.overlay.preview_mode = false;
+                            }
+                            s.config_dirty_sync = true;
+                        }
                         _ => {}
                     }
                 }
@@ -293,21 +364,108 @@ fn ipc_worker_loop(
                         _ => {}
                     }
                 }
+                UiCmd::SetOverlayPreset(preset) => {
+                    match ipc_server::send_request(&IpcRequest::SetOverlayPreset(preset), 1500) {
+                        Ok(IpcResponse::Ack) => {
+                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref mut c) = s.config {
+                                c.overlay.preset = preset;
+                            }
+                            s.config_dirty_sync = true;
+                        }
+                        Ok(IpcResponse::Error(e)) => set_toast(&state, e, true),
+                        Err(e) => set_toast(&state, e, true),
+                        _ => {}
+                    }
+                }
+                UiCmd::StartBenchmark(duration_secs) => {
+                    match ipc_server::send_request(
+                        &IpcRequest::StartBenchmark { duration_secs },
+                        2000,
+                    ) {
+                        Ok(IpcResponse::Benchmark(status)) => {
+                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            Arc::make_mut(&mut s.snapshot).benchmark = status;
+                            drop(s);
+                            set_toast(&state, "已开始 Benchmark 录帧", false);
+                        }
+                        Ok(IpcResponse::Error(e)) => set_toast(&state, e, true),
+                        Err(e) => set_toast(&state, e, true),
+                        _ => {}
+                    }
+                }
+                UiCmd::StopBenchmark => {
+                    match ipc_server::send_request(&IpcRequest::StopBenchmark, 2000) {
+                        Ok(IpcResponse::Benchmark(status)) => {
+                            let msg = status.last_result.as_ref().map(|r| {
+                                format!(
+                                    "Benchmark 完成：{:.1} FPS · 1% Low {:.1} · {} 帧",
+                                    r.avg_fps, r.fps_1_low, r.sample_count
+                                )
+                            }).unwrap_or_else(|| "已停止 Benchmark 录帧".to_string());
+                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            Arc::make_mut(&mut s.snapshot).benchmark = status;
+                            drop(s);
+                            set_toast(&state, msg, false);
+                            if let Ok(IpcResponse::Sessions(list)) =
+                                ipc_server::send_request(&IpcRequest::ListSessions { limit: 100 }, 2000)
+                            {
+                                state.lock().unwrap_or_else(|e| e.into_inner()).sessions = Arc::new(list);
+                            }
+                        }
+                        Ok(IpcResponse::Error(e)) => set_toast(&state, e, true),
+                        Err(e) => set_toast(&state, e, true),
+                        _ => {}
+                    }
+                }
+                UiCmd::ExportDiagnostics(output_path) => {
+                    match ipc_server::send_request(
+                        &IpcRequest::ExportDiagnostics { output_path },
+                        5000,
+                    ) {
+                        Ok(IpcResponse::DiagnosticsExported { path, bytes }) => {
+                            let msg = format!("已导出诊断报告 ({bytes} B): {path}");
+                            state.lock().unwrap_or_else(|e| e.into_inner()).last_diag_export =
+                                Some((msg.clone(), false));
+                            set_toast(&state, msg, false);
+                        }
+                        Ok(IpcResponse::Error(e)) => {
+                            state.lock().unwrap_or_else(|e| e.into_inner()).last_diag_export =
+                                Some((e.clone(), true));
+                            set_toast(&state, e, true);
+                        }
+                        Err(e) => {
+                            state.lock().unwrap_or_else(|e| e.into_inner()).last_diag_export =
+                                Some((e.clone(), true));
+                            set_toast(&state, e, true);
+                        }
+                        _ => {}
+                    }
+                }
                 UiCmd::ResetFpsLows => {
                     let _ = ipc_server::send_request(&IpcRequest::ResetFpsLows, 1500);
                     set_toast(&state, "已重置 1% / 0.1% Low 基线", false);
                 }
                 UiCmd::SetProcessScanActive(active) => {
                     proc_scan_active = active;
+                    if !active { proc_poll_paused = false; }
                     let _ = ipc_server::send_request(&IpcRequest::SetProcessScanActive(active), 1500);
                     if !active {
-                        state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .top_processes
-                            .clear();
+                        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !s.top_processes.is_empty() {
+                            Arc::make_mut(&mut s.top_processes).clear();
+                        }
                     } else {
                         last_proc_poll = Instant::now() - Duration::from_secs(5);
+                    }
+                }
+                UiCmd::SetProcessPollPaused(paused) => {
+                    if proc_poll_paused != paused {
+                        proc_poll_paused = paused;
+                        if !paused && proc_scan_active {
+                            // Resume with a fresh sample right away instead of waiting a full tick.
+                            last_proc_poll = Instant::now() - Duration::from_secs(5);
+                        }
                     }
                 }
                 UiCmd::SetStatsPolling(active) => {
@@ -327,13 +485,13 @@ fn ipc_worker_loop(
                     if let Ok(IpcResponse::TopProcesses(list)) =
                         ipc_server::send_request(&IpcRequest::GetTopProcesses, 2500)
                     {
-                        state.lock().unwrap_or_else(|e| e.into_inner()).top_processes = list;
+                        state.lock().unwrap_or_else(|e| e.into_inner()).top_processes = Arc::new(list);
                     }
                 }
                 UiCmd::RefreshSessions => {
                     match ipc_server::send_request(&IpcRequest::ListSessions { limit: 100 }, 2000) {
                         Ok(IpcResponse::Sessions(list)) => {
-                            state.lock().unwrap_or_else(|e| e.into_inner()).sessions = list;
+                            state.lock().unwrap_or_else(|e| e.into_inner()).sessions = Arc::new(list);
                         }
                         Ok(IpcResponse::Error(err)) => set_toast(&state, err, true),
                         Err(err) => set_toast(&state, err, true),
@@ -349,7 +507,23 @@ fn ipc_worker_loop(
                             state
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .selected_detail = Some(detail);
+                                .selected_detail = Some(Arc::new(detail));
+                        }
+                        Ok(IpcResponse::Error(err)) => set_toast(&state, err, true),
+                        Err(err) => set_toast(&state, err, true),
+                        _ => {}
+                    }
+                }
+                UiCmd::LoadCompareDetail(session_id) => {
+                    match ipc_server::send_request(
+                        &IpcRequest::GetSessionDetail { session_id },
+                        3000,
+                    ) {
+                        Ok(IpcResponse::SessionDetail(detail)) => {
+                            state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .compare_detail = Some(Arc::new(detail));
                         }
                         Ok(IpcResponse::Error(err)) => set_toast(&state, err, true),
                         Err(err) => set_toast(&state, err, true),
@@ -364,7 +538,7 @@ fn ipc_worker_loop(
                         Ok(IpcResponse::Ack) => {
                             {
                                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                                s.sessions.retain(|r| r.id != session_id);
+                                Arc::make_mut(&mut s.sessions).retain(|r| r.id != session_id);
                                 if s.selected_detail
                                     .as_ref()
                                     .is_some_and(|d| d.summary.id == session_id)
@@ -427,7 +601,7 @@ fn ipc_worker_loop(
                             if let Ok(IpcResponse::Sessions(list)) =
                                 ipc_server::send_request(&IpcRequest::ListSessions { limit: 100 }, 2000)
                             {
-                                state.lock().unwrap_or_else(|e| e.into_inner()).sessions = list;
+                                state.lock().unwrap_or_else(|e| e.into_inner()).sessions = Arc::new(list);
                             }
                         }
                         Ok(IpcResponse::Error(err)) => set_toast(&state, err, true),
@@ -595,7 +769,7 @@ fn ipc_worker_loop(
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                             s.last_cleanup_msg = Some(msg.clone());
                             if clear_history {
-                                s.sessions.clear();
+                                Arc::make_mut(&mut s.sessions).clear();
                                 s.selected_detail = None;
                             }
                         }
@@ -616,7 +790,7 @@ fn ipc_worker_loop(
                             if let Ok(IpcResponse::Sessions(list)) =
                                 ipc_server::send_request(&IpcRequest::ListSessions { limit: 100 }, 2000)
                             {
-                                state.lock().unwrap_or_else(|e| e.into_inner()).sessions = list;
+                                state.lock().unwrap_or_else(|e| e.into_inner()).sessions = Arc::new(list);
                             }
                         }
                     }
@@ -629,19 +803,22 @@ fn ipc_worker_loop(
                 UiCmd::ShutdownDaemon => {
                     let _ = ipc_server::send_request(&IpcRequest::Shutdown, 2000);
                     daemon_exited.store(true, Ordering::Release);
+                    stop.store(true, Ordering::Release);
                     egui_ctx.request_repaint();
-                    return;
                 }
             }
-        }
+        });
 
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let now = Instant::now();
         if now.duration_since(last_snap_poll) >= Duration::from_millis(900) {
             last_snap_poll = now;
             match ipc_server::send_request(&IpcRequest::GetSnapshot, 1200) {
                 Ok(IpcResponse::Snapshot(snap)) => {
                     let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                    s.snapshot = snap;
+                    s.snapshot = Arc::new(snap);
                     s.connected = true;
                     s.last_error = None;
                     dirty = true;
@@ -670,12 +847,18 @@ fn ipc_worker_loop(
             }
         }
 
-        if proc_scan_active && now.duration_since(last_proc_poll) >= Duration::from_millis(1200) {
+        // Hovering the process table pauses *display* refreshing (and the underlying on-demand
+        // scan) so rows never reorder underneath the pointer. The daemon is pull-only here, so
+        // pausing the poller costs zero background CPU as well.
+        if proc_scan_active
+            && !proc_poll_paused
+            && now.duration_since(last_proc_poll) >= Duration::from_millis(1200)
+        {
             last_proc_poll = now;
             if let Ok(IpcResponse::TopProcesses(list)) =
                 ipc_server::send_request(&IpcRequest::GetTopProcesses, 2500)
             {
-                state.lock().unwrap_or_else(|e| e.into_inner()).top_processes = list;
+                state.lock().unwrap_or_else(|e| e.into_inner()).top_processes = Arc::new(list);
                 dirty = true;
             }
         }
@@ -693,6 +876,66 @@ fn ipc_worker_loop(
         if dirty {
             egui_ctx.request_repaint();
         }
-        thread::sleep(Duration::from_millis(80));
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        pending_cmd = cmd_rx.recv_timeout(Duration::from_millis(80)).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd_tag(cmd: &UiCmd) -> String {
+        match cmd {
+            UiCmd::LoadSessionDetail(id) => format!("load:{id}"),
+            UiCmd::RefreshSessions => "refresh_sessions".to_string(),
+            UiCmd::FetchConfig => "fetch_config".to_string(),
+            _ => "other".to_string(),
+        }
+    }
+
+    #[test]
+    fn sleep_received_cmd_is_preserved_and_handled_fifo() {
+        let (tx, rx) = unbounded::<UiCmd>();
+        let stop = AtomicBool::new(false);
+
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let _ = tx.send(UiCmd::LoadSessionDetail(11));
+            let _ = tx.send(UiCmd::RefreshSessions);
+        });
+
+        let mut pending_cmd = rx.recv_timeout(Duration::from_millis(80)).ok();
+        let _ = sender.join();
+        assert!(
+            matches!(pending_cmd, Some(UiCmd::LoadSessionDetail(11))),
+            "command arriving during recv_timeout must be retained"
+        );
+
+        let mut handled = Vec::new();
+        let dirty = drain_pending_cmds(&mut pending_cmd, &rx, &stop, |cmd| {
+            handled.push(cmd_tag(&cmd));
+        });
+        assert!(dirty);
+        assert!(pending_cmd.is_none());
+        assert_eq!(handled, vec!["load:11", "refresh_sessions"]);
+    }
+
+    #[test]
+    fn drain_pending_cmds_respects_stop_flag() {
+        let (tx, rx) = unbounded::<UiCmd>();
+        let stop = AtomicBool::new(true);
+        let mut pending_cmd = Some(UiCmd::LoadSessionDetail(7));
+        let _ = tx.send(UiCmd::FetchConfig);
+
+        let mut handled = Vec::new();
+        let dirty = drain_pending_cmds(&mut pending_cmd, &rx, &stop, |cmd| {
+            handled.push(cmd_tag(&cmd));
+        });
+        assert!(!dirty);
+        assert!(handled.is_empty());
+        assert!(pending_cmd.is_some());
     }
 }

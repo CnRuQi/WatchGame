@@ -27,7 +27,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
 
-const SINGLE_INSTANCE_MUTEX: &str = r"Local\WatchGame_SingleInstance_v1";
+fn single_instance_mutex_name() -> String {
+    format!(r"Local\WatchGame_SingleInstance_v1{}", wg_core::ipc::instance_suffix())
+}
 pub(crate) const ERROR_DIALOG_TITLE: &str = "WatchGame 启动错误";
 static PANIC_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
 
@@ -137,18 +139,23 @@ fn parse_selftest_out_dir(args: &[String]) -> Option<String> {
 }
 
 fn wait_for_pid_exit(pid: u32, max_wait: Duration) {
-    let Ok(handle) = open_process_wait_handle(pid) else {
-        return;
-    };
     let start = Instant::now();
-    let timeout_ms = max_wait.as_millis().min(10_000) as u32;
-    let rc = unsafe { WaitForSingleObject(handle.as_win32(), timeout_ms) };
-    if rc == WAIT_OBJECT_0 {
-        tracing::info!(pid, elapsed_ms = start.elapsed().as_millis(), "previous instance exited");
+    match open_process_wait_handle(pid) {
+        Ok(handle) => {
+            let timeout_ms = max_wait.as_millis().min(30_000) as u32;
+            tracing::info!(pid, timeout_ms, "waiting for previous instance process to exit");
+            let rc = unsafe { WaitForSingleObject(handle.as_win32(), timeout_ms) };
+            tracing::info!(pid, signaled = rc == WAIT_OBJECT_0, elapsed_ms = start.elapsed().as_millis(), "wait for previous instance finished");
+        }
+        Err(err) => {
+            // Process may already have exited; record it and continue to mutex acquisition (which is
+            // retried below rather than silently aborting the restart).
+            tracing::info!(pid, error = %err, "previous instance process handle not openable (already exited?)");
+        }
     }
 }
 
-fn run_ui_process(daemon_pid: Option<u32>, init_log: bool, initial_tab: Option<ui::Tab>) {
+fn run_ui_process(daemon_pid: Option<u32>, init_log: bool, initial_tab: Option<ui::Tab>, shot: Option<ui::ShotConfig>) {
     let _log_guard = if init_log {
         Some(wg_core::init_logging("ui"))
     } else {
@@ -179,7 +186,7 @@ fn run_ui_process(daemon_pid: Option<u32>, init_log: bool, initial_tab: Option<u
     if let Err(err) = eframe::run_native(
         ui::WINDOW_TITLE,
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::WatchGameApp::new(cc, daemon_pid, initial_tab)))),
+        Box::new(move |cc| Ok(Box::new(ui::WatchGameApp::new(cc, daemon_pid, initial_tab, shot)))),
     ) {
         tracing::error!(error = %err, "eframe UI exited with error");
         show_error_dialog(ERROR_DIALOG_TITLE, &format!("主界面启动或运行失败:\n{err}"));
@@ -193,6 +200,10 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Initialize namespace suffix from CLI early (environment variables do NOT survive `runas`).
+    if let Some(sfx) = parse_flag_value(&args, "--instance-suffix") {
+        wg_core::init_instance_suffix(&sfx);
+    }
 
     if let Some(mode) = parse_flag_value(&args, "--selftest") {
         ensure_selftest_console();
@@ -218,7 +229,12 @@ fn main() {
                 None
             }
         });
-        run_ui_process(daemon_pid, true, initial_tab);
+        let shot = parse_flag_value(&args, "--shot-dir").map(|d| ui::ShotConfig {
+            dir: std::path::PathBuf::from(d),
+            dark: !args.iter().any(|a| a == "--shot-no-dark"),
+            settle_ms: parse_flag_value(&args, "--shot-settle-ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(900),
+        });
+        run_ui_process(daemon_pid, true, initial_tab, shot);
         return;
     }
 
@@ -234,23 +250,53 @@ fn main() {
         wait_for_pid_exit(wait_pid, Duration::from_secs(5));
     }
 
+    let is_handoff_restart = parse_flag_value(&args, "--wait-exit-pid").is_some();
+    if let Some(wait_pid) =
+        parse_flag_value(&args, "--wait-exit-pid").and_then(|v| v.parse::<u32>().ok())
+    {
+        wait_for_pid_exit(wait_pid, Duration::from_secs(15));
+    }
+
     let start_minimized = args.iter().any(|a| a == "--minimized");
-    let _guard = match SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX) {
-        Ok(Some(guard)) => guard,
-        Ok(None) => {
-            if !start_minimized {
-                if let Err(err) = ipc_server::send_request(&IpcRequest::ShowUi, 1500) {
-                    tracing::warn!(error = %err, "failed to forward ShowUi to existing daemon instance");
+    let mutex_name = single_instance_mutex_name();
+    // Handoff restarts retry mutex acquisition for up to 12s to absorb old-process teardown races
+    // (previously a single `Ok(None)` silently exited the newly elevated daemon).
+    let acquire_deadline = if is_handoff_restart {
+        Instant::now() + Duration::from_secs(12)
+    } else {
+        Instant::now()
+    };
+    let _guard = loop {
+        match SingleInstanceGuard::acquire(&mutex_name) {
+            Ok(Some(guard)) => {
+                if is_handoff_restart {
+                    tracing::info!("acquired single-instance mutex after restart handoff");
                 }
+                break guard;
             }
-            return;
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "failed to acquire single-instance mutex");
-            if !start_minimized {
-                show_error_dialog(ERROR_DIALOG_TITLE, &format!("创建单实例互斥锁失败:\n{err}"));
+            Ok(None) => {
+                if Instant::now() < acquire_deadline {
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                tracing::warn!("single-instance mutex still owned by another live instance; forwarding ShowUi");
+                if !start_minimized {
+                    let _ = ipc_server::send_request(&IpcRequest::ShowUi, 1500);
+                }
+                return;
             }
-            std::process::exit(1);
+            Err(err) => {
+                if err.raw_os_error() == Some(5) && Instant::now() < acquire_deadline {
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                if err.raw_os_error() == Some(5) {
+                    let _ = ipc_server::send_request(&IpcRequest::ShowUi, 1500);
+                } else if !start_minimized {
+                    show_error_dialog(ERROR_DIALOG_TITLE, &format!("创建单实例互斥锁失败:\n{err}"));
+                }
+                std::process::exit(1);
+            }
         }
     };
 
@@ -271,7 +317,7 @@ fn main() {
                 std::process::exit(code);
             }
         };
-        run_ui_process(None, false, None);
+        run_ui_process(None, false, None, None);
         embedded.shutdown();
         return;
     }

@@ -160,7 +160,7 @@ fn compact_bar_idle_hides_fps_and_ft_graph() {
     };
 
     let scene = build_scene(&cfg, &snap);
-    assert_eq!(scene.height, 28, "compact bar height must be 28px at 96 DPI");
+    assert_eq!(scene.height, 34, "compact bar height must be 34px at 96 DPI");
     assert!(
         scene.width <= 280,
         "idle compact bar width must be <= 280px, got {}",
@@ -182,7 +182,7 @@ fn compact_bar_idle_hides_fps_and_ft_graph() {
     let dw_scene = renderer
         .build_measured_scene(&cfg, &snap, 1.0)
         .expect("build_measured_scene");
-    assert_eq!(dw_scene.height, 28);
+    assert_eq!(dw_scene.height, 34);
     assert!(
         dw_scene.width <= 280,
         "DirectWrite idle compact bar width must be <= 280px, got {}",
@@ -245,15 +245,16 @@ fn compact_bar_idle_hides_fps_and_ft_graph() {
 #[test]
 fn compact_bar_game_width_budget() {
     let snap = make_synthetic_snapshot();
-    let cfg = OverlayConfig {
+    let mut cfg = OverlayConfig {
         preset: OverlayPreset::CompactBar,
         scale: 1.0,
         items: HudItemConfig::default(),
         ..Default::default()
     };
+    cfg.items.frame_time_graph = true;
 
     let scene = build_scene(&cfg, &snap);
-    assert_eq!(scene.height, 28, "game compact bar height must be 28px");
+    assert_eq!(scene.height, 34, "game compact bar height must be 34px");
     assert!(
         scene.width <= 460,
         "approx game compact bar width must be <= 460px, got {}",
@@ -270,7 +271,7 @@ fn compact_bar_game_width_budget() {
     let dw_scene = renderer
         .build_measured_scene(&cfg, &snap, 1.0)
         .expect("build_measured_scene");
-    assert_eq!(dw_scene.height, 28);
+    assert_eq!(dw_scene.height, 34);
     assert!(
         dw_scene.width <= 460,
         "DirectWrite game compact bar width must be <= 460px, got {}",
@@ -309,7 +310,7 @@ fn bg_opacity_single_multiply() {
     );
     assert_eq!(
         resolve_text_edge(TextEdgeStyle::Auto, 0.20, OverlayPreset::CompactBar),
-        TextEdgeStyle::Outline4
+        TextEdgeStyle::Outline8
     );
     assert_eq!(
         resolve_text_edge(TextEdgeStyle::Auto, 0.0, OverlayPreset::MinimalFps),
@@ -1045,11 +1046,12 @@ fn custom_font_family_and_size_delta_scene_and_render() {
     let missing_scene = build_scene(&missing_font_cfg, &snap);
 
     assert_eq!(larger_scene.font_family, "Consolas");
-    assert_eq!(larger_scene.font_size_delta, 4.0);
+    // CompactBar adds a +1.5 readability boost on top of the user delta.
+    assert_eq!(larger_scene.font_size_delta, 5.5);
     assert!(larger_scene.width > base_scene.width);
     assert!(larger_scene.height > base_scene.height);
     assert_eq!(missing_scene.font_family, "NonExistentWatchGameFont_XYZ");
-    assert_eq!(missing_scene.font_size_delta, -2.0);
+    assert_eq!(missing_scene.font_size_delta, -0.5);
     assert!(missing_scene.width < base_scene.width);
 
     // DirectWrite rendering must succeed both for an installed font and fallback gracefully for missing font.
@@ -1379,5 +1381,499 @@ fn detailed_and_full_monitor_no_label_truncation_or_overlap() {
             .render_scene_rgba(&dw_scene, backdrop)
             .expect("render_scene_rgba");
         let _ = write_rgba_png(&out_dir.join(format!("{name}.png")), &rgba, w, h);
+    }
+}
+
+#[test]
+fn compact_bar_cells_keep_fixed_positions_when_digits_change() {
+    let base = make_synthetic_snapshot();
+    let cfg = OverlayConfig {
+        preset: OverlayPreset::CompactBar,
+        scale: 1.0,
+        items: HudItemConfig {
+            fps: true,
+            fps_1_low: true,
+            frame_time: true,
+            cpu_usage: true,
+            cpu_temp: true,
+            cpu_clock: true,
+            cpu_power: true,
+            gpu_usage: true,
+            gpu_temp: true,
+            gpu_clock: true,
+            gpu_power: true,
+            vram: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let a = build_scene(&cfg, &base);
+
+    let mut small = base.clone();
+    small.fps.fps = 7.0;
+    small.fps.fps_1_low = 9.0;
+    small.fps.frame_time_ms = 123.4;
+    small.cpu.total_usage_pct = 5.0;
+    small.cpu.temp_c = Some(9.0);
+    small.cpu.avg_clock_mhz = 900.0;
+    small.cpu.power_w = Some(9.0);
+    if let Some(g) = small.gpus.first_mut() {
+        g.usage_pct = 4.0;
+        g.temp_c = Some(8.0);
+        g.clock_mhz = Some(800);
+        g.power_w = Some(7.0);
+        g.vram_used_mb = 512.0;
+        g.vram_total_mb = 4096.0;
+    }
+    let b = build_scene(&cfg, &small);
+    assert_eq!(a.width, b.width, "bar width must be independent of live digits");
+    assert_eq!(a.height, b.height);
+    assert_eq!(a.labels.len(), b.labels.len());
+    for (la, lb) in a.labels.iter().zip(b.labels.iter()) {
+        assert_eq!(la.font, lb.font);
+        assert!(
+            (la.rect.x - lb.rect.x).abs() < 0.01 && (la.rect.w - lb.rect.w).abs() < 0.01,
+            "slot moved when digits changed: '{}' {:?} -> '{}' {:?}",
+            la.text, la.rect, lb.text, lb.rect
+        );
+    }
+    // Real DirectWrite path must be stable as well.
+    let mut renderer = OverlayRenderer::new().expect("OverlayRenderer::new");
+    let da = renderer.build_measured_scene(&cfg, &base, 1.0).expect("dw a");
+    let db = renderer.build_measured_scene(&cfg, &small, 1.0).expect("dw b");
+    assert_eq!(da.width, db.width, "DirectWrite width must be stable across digits");
+    for (la, lb) in da.labels.iter().zip(db.labels.iter()) {
+        assert!(
+            (la.rect.x - lb.rect.x).abs() < 0.01,
+            "DirectWrite slot moved: '{}' x={} -> '{}' x={}",
+            la.text, la.rect.x, lb.text, lb.rect.x
+        );
+    }
+}
+
+#[test]
+fn effective_font_delta_and_compact_bar_zero_clip_all_items() {
+    use wg_overlay::effective_font_size_delta;
+
+    // Single source of truth across presets and clamp edges.
+    assert_eq!(effective_font_size_delta(OverlayPreset::CompactBar, 0.0), 1.5);
+    assert_eq!(effective_font_size_delta(OverlayPreset::CompactBar, 5.0), 6.0);
+    assert_eq!(effective_font_size_delta(OverlayPreset::CompactBar, -3.0), -1.5);
+    assert_eq!(effective_font_size_delta(OverlayPreset::MinimalFps, 0.0), 0.0);
+    assert_eq!(effective_font_size_delta(OverlayPreset::DetailedCard, 2.0), 2.0);
+    assert_eq!(effective_font_size_delta(OverlayPreset::FullMonitor, -1.5), -1.5);
+    assert_eq!(effective_font_size_delta(OverlayPreset::CompactBar, f32::NAN), 1.5);
+
+    let mut snap = make_synthetic_snapshot();
+    snap.cpu.avg_clock_mhz = 4120.0;
+    snap.cpu.temp_c = Some(67.0);
+    if let Some(g) = snap.gpus.iter_mut().find(|g| !g.is_virtual) {
+        g.clock_mhz = Some(1860);
+        g.temp_c = Some(71.0);
+        g.fan_pct = Some(62.0);
+        g.vram_used_mb = 4812.0;
+        g.vram_total_mb = 6144.0;
+    }
+
+    let full_items = HudItemConfig {
+        fps: true,
+        fps_1_low: true,
+        fps_01_low: true,
+        frame_time: true,
+        frame_time_graph: true,
+        cpu_usage: true,
+        cpu_pe_cores: true,
+        cpu_clock: true,
+        cpu_temp: true,
+        cpu_power: true,
+        gpu_usage: true,
+        gpu_temp: true,
+        gpu_clock: true,
+        gpu_power: true,
+        gpu_fan: true,
+        vram: true,
+        ram: true,
+        network: true,
+        disk_temp: true,
+        session_time: true,
+        mouse_hz: true,
+        weather: false,
+    };
+
+    let mut renderer = OverlayRenderer::new().expect("OverlayRenderer::new");
+    let out_dir = std::env::temp_dir().join("wg_overlay_fix_qa");
+
+    for (tag, opacity, backdrop) in [
+        ("transparent_snow", 0.0_f32, Backdrop::LightSnow),
+        ("transparent_dark", 0.0_f32, Backdrop::DarkGame),
+        ("transparent_neon", 0.0_f32, Backdrop::HighContrastNeon),
+        ("plate_dark", 0.72_f32, Backdrop::DarkGame),
+    ] {
+        let cfg = OverlayConfig {
+            preset: OverlayPreset::CompactBar,
+            bg_opacity: opacity,
+            text_edge: TextEdgeStyle::Auto,
+            items: full_items.clone(),
+            ..Default::default()
+        };
+        let scene = renderer
+            .build_measured_scene(&cfg, &snap, 1.0)
+            .expect("build_measured_scene");
+        assert_eq!(
+            scene.font_size_delta,
+            effective_font_size_delta(cfg.preset, cfg.font_size_delta)
+        );
+        assert_eq!(scene.height, 34, "{tag}: height must stay 34px at 96 DPI");
+
+        // All labels must stay strictly inside the surface with no overlap.
+        for (i, a) in scene.labels.iter().enumerate() {
+            assert!(
+                a.rect.x >= 0.0 && a.rect.right() <= scene.width as f32 + 0.5,
+                "{tag}: label '{}' out of bounds [{:.1}..{:.1}] (scene.w={})",
+                a.text, a.rect.x, a.rect.right(), scene.width
+            );
+            for b in scene.labels.iter().skip(i + 1) {
+                let (left, right) = if a.rect.x <= b.rect.x { (a, b) } else { (b, a) };
+                assert!(
+                    left.rect.right() <= right.rect.x + 0.5,
+                    "{tag}: overlapping labels '{}' [{:.1}..{:.1}] vs '{}' [{:.1}..{:.1}]",
+                    left.text, left.rect.x, left.rect.right(),
+                    right.text, right.rect.x, right.rect.right()
+                );
+            }
+        }
+
+        // V-07 checks: VRAM splits value and unit 'G', gpu_fan has 'F' prefix.
+        assert!(scene.labels.iter().any(|l| l.text == "4.7/6" && l.font == FontRole::Value));
+        assert!(scene.labels.iter().any(|l| l.text == "F" && l.font == FontRole::Label));
+        assert!(scene.labels.iter().any(|l| l.text == "G" && l.font == FontRole::Unit));
+        // V-06 check: normal temp uses cool neutral #E2E8F0 rather than amber #FFB040.
+        let temp_lbl = scene.labels.iter().find(|l| l.text == "67").expect("cpu temp 67");
+        assert_eq!(temp_lbl.color, RgbaColor::from_u8([226, 232, 240, 255]));
+
+        if opacity == 0.0 {
+            assert_eq!(scene.text_edge, TextEdgeStyle::Outline8);
+            assert!(
+                !scene.dividers.is_empty() && scene.dividers.len().is_multiple_of(2),
+                "{tag}: bg_opacity=0.0 must render dual-layer vertical dividers, got {}",
+                scene.dividers.len()
+            );
+            assert_eq!(scene.border_color.a, 0.0);
+        } else {
+            assert_eq!(scene.text_edge, TextEdgeStyle::Shadow);
+            assert!(scene.dividers.is_empty());
+        }
+
+        let (rgba, w, h) = renderer
+            .render_scene_rgba(&scene, backdrop)
+            .expect("render_scene_rgba");
+        assert_eq!((w, h), (scene.width, scene.height));
+        let _ = write_rgba_png(&out_dir.join(format!("compact_{tag}.png")), &rgba, w, h);
+    }
+
+    // Also test direct default CompactBar width stays well within budget after fixing DWrite sync.
+    let def_cfg = OverlayConfig {
+        preset: OverlayPreset::CompactBar,
+        bg_opacity: 0.0,
+        ..Default::default()
+    };
+    let def_scene = renderer
+        .build_measured_scene(&def_cfg, &snap, 1.0)
+        .expect("default transparent compact bar");
+    assert!(!def_scene.dividers.is_empty());
+    assert!(def_scene.width <= 460, "default transparent bar width {}", def_scene.width);
+    println!("compact_default_transparent: {}x{}", def_scene.width, def_scene.height);
+}
+
+#[test]
+fn benchmark_rec_badge_all_presets_and_1hz_dot_diff() {
+    let mut snap = make_synthetic_snapshot();
+    snap.benchmark.active = true;
+    snap.benchmark.elapsed_secs = 24.4;
+
+    let mut renderer = OverlayRenderer::new().expect("OverlayRenderer::new");
+    let out_dir = std::env::temp_dir().join("wg_overlay_fix_qa");
+
+    for preset in [
+        OverlayPreset::CompactBar,
+        OverlayPreset::MinimalFps,
+        OverlayPreset::DetailedCard,
+        OverlayPreset::FullMonitor,
+    ] {
+        let cfg = OverlayConfig {
+            preset,
+            bg_opacity: 0.0,
+            text_edge: TextEdgeStyle::Auto,
+            ..Default::default()
+        };
+        let scene = renderer
+            .build_measured_scene(&cfg, &snap, 1.0)
+            .expect("build_measured_scene REC");
+        assert_eq!(scene.pills.len(), 1, "{preset:?}: expected 1 REC pill");
+        let pill = &scene.pills[0];
+        assert!(pill.rect.x >= 0.0 && pill.rect.right() <= scene.width as f32 + 0.5);
+        assert!(pill.rect.y >= 0.0 && pill.rect.bottom() <= scene.height as f32 + 0.5);
+        assert!(pill.outer_shadow.is_some(), "{preset:?}: transparent mode needs outer shadow");
+        assert!(scene.labels.iter().any(|l| l.text == "REC" && l.edge_override == Some(TextEdgeStyle::Shadow)));
+        assert!(scene.labels.iter().any(|l| l.text == "24s"));
+
+        if preset == OverlayPreset::CompactBar {
+            assert_eq!(scene.height, 34);
+            assert!(scene.width <= 460, "REC compact bar width {}", scene.width);
+            let (rgba, w, h) = renderer
+                .render_scene_rgba(&scene, Backdrop::LightSnow)
+                .expect("render REC transparent snow");
+            let _ = write_rgba_png(&out_dir.join("compact_rec_transparent_snow.png"), &rgba, w, h);
+        }
+    }
+
+    // Odd vs even seconds change dot alpha (1Hz diff), and >=60s switches to m:ss format.
+    let mut snap_odd = snap.clone();
+    snap_odd.benchmark.elapsed_secs = 25.0;
+    let mut snap_min = snap.clone();
+    snap_min.benchmark.elapsed_secs = 65.0;
+    let cfg = OverlayConfig {
+        preset: OverlayPreset::CompactBar,
+        bg_opacity: 0.0,
+        ..Default::default()
+    };
+    let s_even = build_scene(&cfg, &snap);
+    let s_odd = build_scene(&cfg, &snap_odd);
+    let s_min = build_scene(&cfg, &snap_min);
+    assert_ne!(s_even, s_odd, "REC scene must update on 1Hz second boundary");
+    assert_ne!(s_even.pills[0].dot, s_odd.pills[0].dot);
+    assert!(s_min.labels.iter().any(|l| l.text == "1:05"));
+
+    // Inactive benchmark adds zero pills.
+    let mut snap_off = snap;
+    snap_off.benchmark.active = false;
+    let s_off = build_scene(&cfg, &snap_off);
+    assert!(s_off.pills.is_empty());
+    assert!(s_off.labels.iter().all(|l| l.text != "REC"));
+}
+
+#[test]
+fn alert_state_changes_colors_glow_and_scene_equality() {
+    let base_snap = make_synthetic_snapshot();
+    let cfg_trans = OverlayConfig {
+        preset: OverlayPreset::CompactBar,
+        bg_opacity: 0.0,
+        ..Default::default()
+    };
+    let cfg_plate = OverlayConfig {
+        preset: OverlayPreset::CompactBar,
+        bg_opacity: 0.72,
+        ..Default::default()
+    };
+
+    let clean = build_scene(&cfg_trans, &base_snap);
+    assert!(clean.alert_glow.is_none());
+
+    let mut alert_snap = base_snap.clone();
+    alert_snap.alerts.cpu_overheat = true;
+    alert_snap.alerts.gpu_overheat = true;
+    alert_snap.alerts.low_fps = true;
+    alert_snap.alerts.summary = "CPU/GPU overheat, low FPS".to_string();
+
+    let s_trans = build_scene(&cfg_trans, &alert_snap);
+    let s_plate = build_scene(&cfg_plate, &alert_snap);
+    assert_ne!(clean, s_trans, "OverlayScene diff cache must detect alert toggle");
+
+    let glow_t = s_trans.alert_glow.as_ref().expect("transparent alert glow");
+    assert!(glow_t.is_transparent_mode);
+    assert_eq!(glow_t.underlines.len(), 3, "FPS + CPU + GPU underlines expected");
+    assert!(glow_t.underlines.iter().all(|u| u.backing.is_some()));
+
+    let glow_p = s_plate.alert_glow.as_ref().expect("plate alert glow");
+    assert!(!glow_p.is_transparent_mode);
+    assert_eq!(glow_p.underlines.len(), 3);
+    assert!(glow_p.underlines.iter().all(|u| u.backing.is_none()));
+
+    // Check high-contrast coral alert text color on FPS and CPU temp labels.
+    let alert_red_trans = RgbaColor::from_u8([255, 107, 107, 255]);
+    assert!(s_trans.labels.iter().any(|l| l.text == "120" && l.color == alert_red_trans));
+    assert!(s_trans.labels.iter().any(|l| l.text == "71" && l.color == alert_red_trans));
+    assert!(s_trans.labels.iter().any(|l| l.text == "76" && l.color == alert_red_trans));
+
+    let alert_red_plate = RgbaColor::from_u8([248, 113, 113, 255]);
+    assert!(s_plate.labels.iter().any(|l| l.text == "120" && l.color == alert_red_plate));
+
+    // Render both modes + REC combo on LightSnow to verify Direct2D path.
+    let mut combo_snap = alert_snap;
+    combo_snap.benchmark.active = true;
+    combo_snap.benchmark.elapsed_secs = 24.0;
+    let mut renderer = OverlayRenderer::new().expect("OverlayRenderer::new");
+    let combo_scene = renderer
+        .build_measured_scene(&cfg_trans, &combo_snap, 1.0)
+        .expect("build combo scene");
+    let (rgba, w, h) = renderer
+        .render_scene_rgba(&combo_scene, Backdrop::LightSnow)
+        .expect("render combo alert+REC");
+    let out_dir = std::env::temp_dir().join("wg_overlay_fix_qa");
+    let _ = write_rgba_png(&out_dir.join("compact_rec_alert_transparent_snow.png"), &rgba, w, h);
+
+    // Also verify partial alert diff changes scene.
+    let mut cpu_only = base_snap;
+    cpu_only.alerts.cpu_overheat = true;
+    let s_cpu = build_scene(&cfg_trans, &cpu_only);
+    assert_ne!(clean, s_cpu);
+    assert_ne!(s_cpu, s_trans);
+    assert_eq!(s_cpu.alert_glow.as_ref().expect("cpu glow").underlines.len(), 1);
+}
+
+#[test]
+fn controller_benchmark_hotkey_set_and_clear_zero_leak() {
+    let snap = Arc::new(ArcSwap::from_pointee(make_synthetic_snapshot()));
+    let (ev_tx, _ev_rx) = unbounded::<OverlayEvent>();
+    let cfg = OverlayConfig {
+        enabled: true,
+        preview_mode: false,
+        hotkey_toggle: String::new(),
+        hotkey_toggle_lock: String::new(),
+        hotkey_reset_lows: String::new(),
+        hotkey_cycle_preset: String::new(),
+        ..Default::default()
+    };
+    let (gdi_before, user_before) = gui_counts();
+    let mut ctrl = OverlayController::spawn(cfg, snap, ev_tx).expect("spawn controller");
+    ctrl.set_benchmark_hotkey("Ctrl+Alt+Shift+F12".to_string());
+    ctrl.set_benchmark_hotkey("Invalid++Key".to_string());
+    ctrl.set_benchmark_hotkey(String::new());
+    std::thread::sleep(Duration::from_millis(60));
+    ctrl.shutdown();
+    let (gdi_after, user_after) = gui_counts();
+    assert!(gdi_after as i64 - gdi_before as i64 <= 2);
+    assert!(user_after as i64 - user_before as i64 <= 2);
+}
+
+#[test]
+fn full_monitor_graph_spike_clears_axis_labels() {
+    use wg_overlay::renderer::{compute_graph_plot_geometry, GRAPH_LABEL_BASE_PX};
+    use wg_overlay::RectF;
+
+    // 1. Pure geometry invariants across scales and card sizes.
+    for &scale in &[0.75_f32, 1.0, 1.25, 1.5, 2.0] {
+        for &(w, h) in &[(120.0_f32, 50.0_f32), (220.0, 50.0), (280.0, 40.0), (200.0, 30.0)] {
+            let rect = RectF::new(10.0 * scale, 20.0 * scale, w * scale, h * scale);
+            let axis_px = (GRAPH_LABEL_BASE_PX * scale).max(MIN_FONT_PX);
+            let g = compute_graph_plot_geometry(rect, FRAME_TIME_GRAPH_CAP_MS, true, scale, 0.0, axis_px);
+            assert!(g.show_labels, "scale={scale} w={w} h={h} should show labels");
+            assert!(
+                g.label_gap >= 4.0 * scale - 1e-3,
+                "scale={scale}: label_gap={} < {}",
+                g.label_gap,
+                4.0 * scale
+            );
+            assert!(
+                g.plot_r + g.label_gap <= g.label_col_l + 1e-3,
+                "scale={scale}: plot_r={} + gap={} > label_col_l={}",
+                g.plot_r,
+                g.label_gap,
+                g.label_col_l
+            );
+            let visible: Vec<(RectF, &str)> = g.marks.into_iter().flatten().collect();
+            assert!(visible.len() >= 2, "scale={scale} h={h}: expected at least 50ms/0ms marks");
+            for &(mr, txt) in &visible {
+                assert!(
+                    mr.x >= g.label_col_l - 1e-3 && mr.right() <= g.label_col_r + 1e-3,
+                    "scale={scale} h={h} mark {txt} horizontally outside label col"
+                );
+                assert!(
+                    mr.y >= rect.y - 1e-3 && mr.bottom() <= rect.bottom() + 1e-3,
+                    "scale={scale} h={h} mark {txt} vertically outside graph rect: {mr:?} vs {rect:?}"
+                );
+            }
+            for pair in visible.windows(2) {
+                let (top, top_txt) = pair[0];
+                let (bot, bot_txt) = pair[1];
+                assert!(
+                    bot.y - top.bottom() >= 2.0 * scale - 1e-3,
+                    "scale={scale} h={h}: marks '{top_txt}' ({top:?}) and '{bot_txt}' ({bot:?}) too close"
+                );
+            }
+        }
+    }
+
+    // Degenerate narrow graph disables labels cleanly instead of crushing plot width.
+    let narrow = compute_graph_plot_geometry(RectF::new(0.0, 0.0, 56.0, 50.0), 50.0, true, 1.0, 24.0, 8.5);
+    assert!(!narrow.show_labels);
+
+    // 2. Render FullMonitor and DetailedCard with heavy right-edge spikes and verify pixels.
+    let mut snap = make_synthetic_snapshot();
+    snap.active_session = Some(ActiveSessionInfo {
+        session_id: 1,
+        exe_name: "StarRail.exe".to_string(),
+        pid: 1234,
+        elapsed_secs: 14 * 60 + 22,
+        render_api: RenderApi::D3D12,
+        ..Default::default()
+    });
+    let mut spikes = vec![8.2_f32; 60];
+    spikes[20] = 24.0;
+    spikes[40] = 31.0;
+    spikes[55] = 26.0;
+    spikes[56] = 48.0;
+    spikes[57] = 19.5;
+    spikes[58] = 34.0;
+    spikes[59] = 46.0;
+    snap.fps.frame_time_history_ms = spikes;
+
+    let mut renderer = OverlayRenderer::new().expect("OverlayRenderer::new");
+    let out_dir = std::env::temp_dir().join("wg_overlay_fix_qa");
+
+    for (name, preset) in [
+        ("full_monitor_spike_dark", OverlayPreset::FullMonitor),
+        ("detailed_card_spike_dark", OverlayPreset::DetailedCard),
+    ] {
+        let mut cfg = OverlayConfig {
+            preset,
+            scale: 1.0,
+            ..Default::default()
+        };
+        cfg.items.frame_time_graph = true;
+        let scene = renderer
+            .build_measured_scene(&cfg, &snap, 1.0)
+            .expect("build_measured_scene");
+        let graph = scene.graph.as_ref().expect("graph present");
+        assert!(graph.show_labels);
+        let geom = renderer.graph_plot_geometry(graph, scene.scale);
+        let (rgba, w, h) = renderer
+            .render_scene_rgba(&scene, Backdrop::DarkGame)
+            .expect("render_scene_rgba");
+        write_rgba_png(&out_dir.join(format!("{name}.png")), &rgba, w, h)
+            .expect("write spike png");
+
+        // Confirm coral-red spike pixels exist in the plot area...
+        let is_spike_px = |px: [u8; 4]| px[0] > 150 && px[0] > px[1].saturating_add(40) && px[0] > px[2].saturating_add(40);
+        let y0 = (graph.rect.y.floor().max(0.0) as u32).min(h);
+        let y1 = (graph.rect.bottom().ceil().max(0.0) as u32).min(h);
+        let plot_x0 = (geom.plot_l.floor().max(0.0) as u32).min(w);
+        let plot_x1 = (geom.plot_r.ceil().max(0.0) as u32).min(w);
+        let mut plot_spikes = 0usize;
+        for y in y0..y1 {
+            for x in plot_x0..plot_x1 {
+                let i = ((y * w + x) * 4) as usize;
+                if is_spike_px([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]) {
+                    plot_spikes += 1;
+                }
+            }
+        }
+        assert!(plot_spikes > 10, "{name}: expected visible red spike pixels in plot area");
+
+        // ...and ZERO red spike pixels enter the gap + right label column (beyond the 1px round cap).
+        let safe_x0 = ((geom.plot_r + 1.5 * scene.scale).ceil().max(0.0) as u32).min(w);
+        let safe_x1 = (graph.rect.right().floor().max(0.0) as u32).min(w);
+        assert!(safe_x0 < geom.label_col_l.floor() as u32, "{name}: expected clean buffer before label col");
+        for y in y0..y1 {
+            for x in safe_x0..safe_x1 {
+                let i = ((y * w + x) * 4) as usize;
+                let px = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+                assert!(
+                    !is_spike_px(px),
+                    "{name}: spike pixel leaked into label zone at ({x}, {y}) rgb=({},{},{}) plot_r={:.1} label_l={:.1}",
+                    px[0], px[1], px[2], geom.plot_r, geom.label_col_l
+                );
+            }
+        }
     }
 }

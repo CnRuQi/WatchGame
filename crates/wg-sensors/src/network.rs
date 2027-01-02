@@ -119,15 +119,26 @@ pub fn compute_net_rates(
 }
 
 /// Network throughput collector backed by `GetIfTable2` with RAII `FreeMibTable`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NetworkCollector {
     prev_counters: HashMap<u64, RawNetCounters>,
     prev_instant: Option<Instant>,
+    idle_sleep_enabled: bool,
+}
+
+impl Default for NetworkCollector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NetworkCollector {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            prev_counters: HashMap::new(),
+            prev_instant: None,
+            idle_sleep_enabled: true,
+        }
     }
 
     pub fn sample(&mut self, now: Instant) -> Vec<NetworkMetrics> {
@@ -216,11 +227,21 @@ impl MetricSource for NetworkCollector {
         match mode {
             PowerMode::DesktopVisible => Some(Duration::ZERO),
             PowerMode::InGameOverlay => Some(Duration::from_secs(2)),
-            PowerMode::TrayIdle => None,
+            PowerMode::TrayIdle => {
+                if self.idle_sleep_enabled {
+                    None
+                } else {
+                    Some(Duration::from_secs(2))
+                }
+            }
         }
     }
 
     fn refresh(&mut self, now: Instant, _mode: PowerMode, snapshot: &mut MetricsSnapshot) {
         snapshot.network = self.sample(now);
+    }
+
+    fn update_intervals(&mut self, _slow_interval: Duration, idle_sleep_enabled: bool) {
+        self.idle_sleep_enabled = idle_sleep_enabled;
     }
 }

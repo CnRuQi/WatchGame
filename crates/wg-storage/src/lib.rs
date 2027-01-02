@@ -5,7 +5,10 @@ pub mod store;
 pub mod writer;
 
 pub use error::{Result, StorageError};
-pub use export::{csv_escape, export_session_detail, render_csv, write_file_atomic};
+pub use export::{
+    csv_escape, export_session_detail, render_csv, validate_export_output_path,
+    validate_output_path_with_ext, write_file_atomic,
+};
 pub use schema::{
     configure_connection, init_schema, recover_orphan_sessions, BUSY_TIMEOUT_MS, SCHEMA_VERSION,
 };

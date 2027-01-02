@@ -7,8 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
 use wg_core::model::ProcessEntry;
 use wg_storage::{
-    csv_escape, EndSessionUpdate, ExportFormat, FlushBackoff, NewSession, RenderApi, SessionDetail,
-    SessionEndReason, SessionSampleRow, StorageDb, StorageError, StorageHandle, SCHEMA_VERSION,
+    csv_escape, validate_export_output_path, validate_output_path_with_ext, EndSessionUpdate,
+    ExportFormat, FlushBackoff, NewSession, RenderApi, SessionDetail, SessionEndReason,
+    SessionSampleRow, StorageDb, StorageError, StorageHandle, SCHEMA_VERSION,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -779,4 +780,106 @@ fn prune_delete_all_and_vacuum_preserve_active_sessions_and_clean_orphans() {
     assert_eq!(mem.prune_old_sessions(0).expect("mem prune 0"), 0);
     assert_eq!(mem.delete_all_sessions().expect("mem delete all"), 0);
     mem.vacuum_and_checkpoint().expect("mem vacuum");
+}
+
+#[test]
+fn legacy_sessions_table_migrates_is_benchmark_idempotently_and_persists_flag() {
+    let dir = TempDirGuard::new("bench_migrate");
+    let db_path = dir.path.join("legacy.db");
+
+    // Create a pre-v2.1 database whose `sessions` table lacks `is_benchmark`.
+    let start_unix: i64 = 1_760_020_000;
+    let legacy_id = {
+        let conn = Connection::open(&db_path).expect("create legacy db");
+        conn.execute_batch(
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1');
+             CREATE TABLE sessions (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 exe_name TEXT NOT NULL,
+                 exe_path TEXT,
+                 pid INTEGER,
+                 start_time INTEGER NOT NULL,
+                 end_time INTEGER,
+                 gametime_s INTEGER,
+                 dx_version TEXT NOT NULL DEFAULT 'Unknown',
+                 avg_fps REAL,
+                 low1_fps REAL,
+                 low01_fps REAL,
+                 is_mock INTEGER NOT NULL DEFAULT 0,
+                 end_reason TEXT
+             );
+             INSERT INTO sessions (exe_name, start_time, end_time, gametime_s, dx_version, avg_fps, end_reason)
+             VALUES ('StarRail.exe', 1760020000, 1760020060, 60, 'D3D11', 118.5, 'user_stopped');",
+        )
+        .expect("seed legacy schema");
+        conn.last_insert_rowid()
+    };
+
+    // First open migrates `sessions.is_benchmark` cleanly without losing existing rows.
+    let handle = StorageHandle::open(&db_path).expect("open migrated db");
+    let sessions = handle.list_sessions(10).expect("list sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, legacy_id);
+    assert_eq!(sessions[0].exe_name, "StarRail.exe");
+    assert!(!sessions[0].is_benchmark);
+
+    // Mark and clear via StorageHandle.
+    handle
+        .mark_session_benchmark(legacy_id, true)
+        .expect("mark benchmark true");
+    let detail = handle
+        .get_session_detail(legacy_id)
+        .expect("get detail")
+        .expect("exists");
+    assert!(detail.summary.is_benchmark);
+
+    let err = handle
+        .mark_session_benchmark(999_999, true)
+        .expect_err("missing session must error");
+    assert!(matches!(err, StorageError::SessionNotFound(999_999)));
+
+    let bench_sid = handle
+        .start_session("cs2.exe", None, Some(42), start_unix + 100, RenderApi::D3D11, false)
+        .expect("start bench session");
+    handle
+        .mark_session_benchmark(bench_sid, true)
+        .expect("mark new session benchmark");
+    handle
+        .mark_session_benchmark(legacy_id, false)
+        .expect("clear benchmark flag");
+    handle.shutdown();
+
+    // Reopening again must be idempotent and retain exact flags.
+    let mut reopened = StorageDb::open(&db_path).expect("reopen migrated db");
+    let rows = reopened.list_sessions(10).expect("list reopened");
+    assert_eq!(rows.len(), 2);
+    let cs2_row = rows.iter().find(|r| r.id == bench_sid).expect("cs2 row");
+    let star_row = rows.iter().find(|r| r.id == legacy_id).expect("star row");
+    assert!(cs2_row.is_benchmark);
+    assert!(!star_row.is_benchmark);
+    reopened
+        .mark_session_benchmark(bench_sid, false)
+        .expect("clear via StorageDb");
+    assert!(
+        !reopened
+            .get_session_detail(bench_sid)
+            .expect("detail")
+            .expect("exists")
+            .summary
+            .is_benchmark
+    );
+}
+
+#[test]
+fn validate_output_path_with_ext_hardens_device_unc_and_traversal() {
+    let base = std::env::temp_dir().join("wg_diag_path_test");
+    assert!(validate_output_path_with_ext("json", &base.join("diag.json")).is_ok());
+    assert!(validate_output_path_with_ext(".zip", &base.join("bundle.ZIP")).is_ok());
+    assert!(validate_export_output_path(ExportFormat::Csv, &base.join("ok.csv")).is_ok());
+    assert!(validate_output_path_with_ext("json", &base.join("sub\\..\\diag.json")).is_err());
+    assert!(validate_output_path_with_ext("json", std::path::Path::new(r"\\.\pipe\evil.json")).is_err());
+    assert!(validate_output_path_with_ext("json", std::path::Path::new(r"\\?\C:\tmp\evil.json")).is_err());
+    assert!(validate_output_path_with_ext("zip", std::path::Path::new(r"\\server\share\out.zip")).is_err());
+    assert!(validate_output_path_with_ext("json", std::path::Path::new(r"C:\ProgramData\WatchGame\diag.json")).is_err());
 }

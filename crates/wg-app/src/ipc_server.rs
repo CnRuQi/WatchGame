@@ -1,13 +1,15 @@
-use std::io::{self, BufReader, Write};
+use std::io;
+#[cfg(test)]
+use std::io::Write;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 use wg_core::handle::{CancelSignal, OwnedWinHandle};
+use wg_core::security::current_user_security_attributes;
 use wg_core::ipc::{
-    decode_line, encode_line, read_message, write_message, IpcRequest, IpcResponse, IPC_PIPE_NAME,
-    MAX_IPC_MESSAGE_BYTES,
+    decode_line, encode_line, IpcRequest, IpcResponse, ipc_pipe_name, MAX_IPC_MESSAGE_BYTES,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -48,6 +50,7 @@ fn create_manual_event() -> io::Result<OwnedWinHandle> {
 }
 
 fn create_pipe_instance(pipe_name_wide: &[u16]) -> io::Result<OwnedWinHandle> {
+    let sa = current_user_security_attributes();
     let raw = unsafe {
         CreateNamedPipeW(
             PCWSTR(pipe_name_wide.as_ptr()),
@@ -57,7 +60,7 @@ fn create_pipe_instance(pipe_name_wide: &[u16]) -> io::Result<OwnedWinHandle> {
             PIPE_BUF_SIZE,
             PIPE_BUF_SIZE,
             1000,
-            None,
+            sa.as_ref().map(|g| g.as_ptr()),
         )
     };
     OwnedWinHandle::from_win32(raw)
@@ -344,7 +347,7 @@ impl IpcServer {
         cancel: CancelSignal,
         handler: impl Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::start_named(IPC_PIPE_NAME.to_string(), cancel, handler)
+        Self::start_named(ipc_pipe_name(), cancel, handler)
     }
 
     fn start_named(
@@ -464,8 +467,10 @@ fn server_loop(
     debug!("IPC server loop exited");
 }
 
+#[cfg(test)]
 struct SyncPipeIo(OwnedWinHandle);
 
+#[cfg(test)]
 impl io::Read for SyncPipeIo {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut n = 0u32;
@@ -485,6 +490,7 @@ impl io::Read for SyncPipeIo {
     }
 }
 
+#[cfg(test)]
 impl Write for SyncPipeIo {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut n = 0u32;
@@ -498,9 +504,23 @@ impl Write for SyncPipeIo {
     }
 }
 
+#[cfg(test)]
 fn open_pipe_client(pipe_name: &str, timeout_ms: u32) -> Result<OwnedWinHandle, String> {
+    open_pipe_client_mode(pipe_name, timeout_ms, false)
+}
+
+fn open_pipe_client_mode(
+    pipe_name: &str,
+    timeout_ms: u32,
+    overlapped: bool,
+) -> Result<OwnedWinHandle, String> {
     let pipe_wide = to_wide_null(pipe_name);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let flags = if overlapped {
+        FILE_FLAG_OVERLAPPED
+    } else {
+        Default::default()
+    };
 
     loop {
         match unsafe {
@@ -510,7 +530,7 @@ fn open_pipe_client(pipe_name: &str, timeout_ms: u32) -> Result<OwnedWinHandle, 
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                Default::default(),
+                flags,
                 None,
             )
         } {
@@ -534,7 +554,7 @@ fn open_pipe_client(pipe_name: &str, timeout_ms: u32) -> Result<OwnedWinHandle, 
 
 /// Send one NDJSON IPC request over `\\.\pipe\WatchGame_IPC_v1` and receive one response.
 pub fn send_request(req: &IpcRequest, timeout_ms: u32) -> Result<IpcResponse, String> {
-    send_request_to(IPC_PIPE_NAME, req, timeout_ms)
+    send_request_to(&ipc_pipe_name(), req, timeout_ms)
 }
 
 fn send_request_to(
@@ -542,12 +562,23 @@ fn send_request_to(
     req: &IpcRequest,
     timeout_ms: u32,
 ) -> Result<IpcResponse, String> {
-    let handle = open_pipe_client(pipe_name, timeout_ms)?;
-    let mut io = SyncPipeIo(handle);
-    write_message(&mut io, req).map_err(|e| format!("发送 IPC 请求失败: {e}"))?;
-    let mut reader = BufReader::new(io);
-    match read_message::<_, IpcResponse>(&mut reader) {
-        Ok(Some(resp)) => Ok(resp),
+    // Use overlapped I/O for BOTH write and read: previously timeout_ms only bounded Connect(),
+    // while a stalled server caused ReadFile on a synchronous handle to block forever (freezing
+    // the UI IPC worker and preventing UI shutdown).
+    let budget = Duration::from_millis(timeout_ms.max(50) as u64);
+    let start = Instant::now();
+    let handle = open_pipe_client_mode(pipe_name, timeout_ms, true)?;
+    let cancel = CancelSignal::new().map_err(|e| format!("创建 IPC 取消事件失败: {e}"))?;
+    let ov_event = create_manual_event().map_err(|e| format!("创建 IPC 完成事件失败: {e}"))?;
+    let line = encode_line(req).map_err(|e| format!("编码 IPC 请求失败: {e}"))?;
+    let line = line.as_bytes();
+
+    let remaining = |start: Instant, budget: Duration| budget.saturating_sub(start.elapsed());
+    write_all_overlapped(&handle, &ov_event, &cancel, line, remaining(start, budget))
+        .map_err(|e| format!("发送 IPC 请求失败: {e}"))?;
+    match read_line_overlapped(&handle, &ov_event, &cancel, remaining(start, budget)) {
+        Ok(Some(text)) => decode_line::<IpcResponse>(&text)
+            .map_err(|e| format!("解析 IPC 响应失败: {e}")),
         Ok(None) => Err("守护进程提前关闭了 IPC 连接".to_string()),
         Err(err) => Err(format!("读取 IPC 响应失败: {err}")),
     }
@@ -556,6 +587,8 @@ fn send_request_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufReader;
+    use wg_core::ipc::{read_message, write_message};
     use std::time::{SystemTime, UNIX_EPOCH};
     use wg_core::model::MetricsSnapshot;
 
@@ -642,6 +675,58 @@ mod tests {
             "expected Ack for Shutdown, got: {ack:?}"
         );
 
+        server.stop();
+    }
+
+    #[test]
+    fn send_request_times_out_when_handler_stalls() {
+        let pipe_name = format!("{}_timeout_{}", unique_pipe_name(), std::process::id());
+        let cancel = CancelSignal::new().expect("cancel");
+        let mut server = IpcServer::start_named(pipe_name.clone(), cancel.clone(), move |req| match req {
+            IpcRequest::Ping => {
+                thread::sleep(Duration::from_millis(900));
+                IpcResponse::Pong { pid: 1, is_elevated: false, uptime_secs: 0 }
+            }
+            _ => IpcResponse::Ack,
+        })
+        .expect("start timeout test server");
+        thread::sleep(Duration::from_millis(50));
+
+        let t0 = Instant::now();
+        let res = send_request_to(&pipe_name, &IpcRequest::Ping, 200);
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "expected timeout error, got {res:?}");
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "send_request_to ignored timeout_ms and blocked for {elapsed:?}"
+        );
+
+        // Cancel server so its sleep finishes quickly? Handler sleep is bounded at 900ms;
+        // server.stop() waits for the handler to return and sees cancel on ConnectNamedPipe.
+        cancel.cancel();
+        server.stop();
+    }
+
+    #[test]
+    fn consecutive_overlapped_client_requests_succeed_under_pressure() {
+        let pipe_name = unique_pipe_name();
+        let cancel = CancelSignal::new().expect("cancel");
+        let mut server = IpcServer::start_named(pipe_name.clone(), cancel, move |req| match req {
+            IpcRequest::Ping => IpcResponse::Pong {
+                pid: std::process::id(),
+                is_elevated: true,
+                uptime_secs: 99,
+            },
+            _ => IpcResponse::Ack,
+        })
+        .expect("start overlapped client server");
+        thread::sleep(Duration::from_millis(50));
+
+        for _ in 0..30 {
+            let r = send_request_to(&pipe_name, &IpcRequest::Ping, 1500)
+                .expect("overlapped ping should succeed");
+            assert!(matches!(r, IpcResponse::Pong { is_elevated: true, .. }));
+        }
         server.stop();
     }
 }

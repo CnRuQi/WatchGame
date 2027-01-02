@@ -7,12 +7,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use crossbeam_channel::unbounded;
-use wg_core::config::{OverlayConfig, OverlayPreset, TextEdgeStyle};
+use wg_core::config::{AnchorPosition, OverlayConfig, OverlayPreset, TextEdgeStyle};
 use wg_core::handle::current_process_handle_count;
 use wg_core::model::{
-    ActiveSessionInfo, CpuMetrics, DiskMetrics, EtwStatus, ExportFormat, FpsMetrics, GpuMetrics,
-    GpuVendor, MemoryMetrics, MetricsSnapshot, NetworkMetrics, PawnIoStatus, PresentMode,
-    RenderApi, SessionEndReason, SessionSampleRow,
+    ActiveSessionInfo, AlertState, BenchmarkStatus, CpuMetrics, DiskMetrics, EtwStatus,
+    ExportFormat, FpsMetrics, GpuMetrics, GpuVendor, MemoryMetrics, MetricsSnapshot,
+    NetworkMetrics, PawnIoStatus, PresentMode, RenderApi, SessionEndReason, SessionSampleRow,
 };
 use wg_fps::{SessionEvent, SessionManager};
 use wg_overlay::{write_rgba_png, Backdrop, OverlayRenderer};
@@ -266,15 +266,15 @@ fn verify_and_write_case(
     let mut checks = serde_json::Map::new();
     match filename {
         "compact_game_dark.png" | "compact_game_snow.png" => {
-            if height != 28 || width > 460 {
+            if height != 34 || width > 460 {
                 return Err(format!(
-                    "{filename} size assertion failed: got {width}x{height} (expected h=28, w<=460)"
+                    "{filename} size assertion failed: got {width}x{height} (expected h=34, w<=460)"
                 ));
             }
         }
         "compact_idle_dark.png" => {
             let has_dashes = scene.labels.iter().any(|l| l.text.contains("--"));
-            if has_dashes || scene.graph.is_some() || width > 280 || height != 28 {
+            if has_dashes || scene.graph.is_some() || width > 280 || height != 34 {
                 return Err(format!(
                     "{filename} idle assertion failed: size={width}x{height}, has_dashes={has_dashes}, has_graph={}",
                     scene.graph.is_some()
@@ -282,9 +282,9 @@ fn verify_and_write_case(
             }
         }
         "compact_dpi150_neon.png" => {
-            if height != 42 {
+            if height != 51 {
                 return Err(format!(
-                    "{filename} DPI 1.5x assertion failed: got {width}x{height} (expected h=42)"
+                    "{filename} DPI 1.5x assertion failed: got {width}x{height} (expected h=51)"
                 ));
             }
         }
@@ -353,15 +353,41 @@ fn verify_and_write_case(
                     "{filename} corners not transparent: [{corner_tl},{corner_tr},{corner_bl},{corner_br}]"
                 ));
             }
-            if !(178..=190).contains(&plate_median) {
+            if !(212..=226).contains(&plate_median) {
                 return Err(format!(
-                    "{filename} plate alpha out of [178,190]: {plate_median}"
+                    "{filename} plate alpha out of [212,226]: {plate_median}"
                 ));
             }
             if max_alpha != 255 {
                 return Err(format!(
                     "{filename} expected opaque glyph alpha=255, got {max_alpha}"
                 ));
+            }
+        }
+        "compact_transparent_snow.png"
+        | "compact_transparent_dark.png"
+        | "compact_rec_alert_snow.png" => {
+            if height != 34 {
+                return Err(format!(
+                    "{filename} height assertion failed: got {width}x{height} (expected h=34)"
+                ));
+            }
+            for lbl in &scene.labels {
+                if lbl.rect.x < 0.0 || lbl.rect.x + lbl.rect.w > width as f32 + 0.5 {
+                    return Err(format!(
+                        "{filename} label '{}' clipped out of bounds [0,{width}]: x={} w={}",
+                        lbl.text, lbl.rect.x, lbl.rect.w
+                    ));
+                }
+            }
+            if filename == "compact_rec_alert_snow.png" {
+                let has_rec = scene.labels.iter().any(|l| l.text.contains("REC"));
+                if !has_rec || scene.alert_glow.is_none() {
+                    return Err(format!(
+                        "{filename} missing REC badge ({has_rec}) or alert_glow ({})",
+                        scene.alert_glow.is_some()
+                    ));
+                }
             }
         }
         _ => {}
@@ -394,11 +420,38 @@ fn selftest_render_overlay(out_dir_arg: Option<&str>) -> Result<(), String> {
     let compact_cfg = base_overlay_cfg(OverlayPreset::CompactBar);
     let mut compact_blur_cfg = compact_cfg.clone();
     compact_blur_cfg.bg_blur = true;
+    // Rich opt-in layout (what existing power users may have enabled) for overlap review.
+    let mut compact_rich_cfg = compact_cfg.clone();
+    compact_rich_cfg.items.fps_1_low = true;
+    compact_rich_cfg.items.frame_time = true;
+    compact_rich_cfg.items.cpu_clock = true;
+    compact_rich_cfg.items.cpu_power = true;
+    compact_rich_cfg.items.gpu_clock = true;
+    compact_rich_cfg.items.gpu_power = true;
+    compact_rich_cfg.items.vram = true;
+    let mut compact_transparent_cfg = compact_cfg.clone();
+    compact_transparent_cfg.bg_opacity = 0.0;
+    compact_transparent_cfg.anchor = AnchorPosition::TopCenter;
+    let mut rec_alert_snap = game_snap.clone();
+    rec_alert_snap.benchmark = BenchmarkStatus {
+        active: true,
+        target_exe: Some("StarRail.exe".to_string()),
+        elapsed_secs: 24.0,
+        remaining_secs: Some(36.0),
+        frame_count: 2880,
+        last_result: None,
+    };
+    rec_alert_snap.alerts = AlertState {
+        cpu_overheat: true,
+        gpu_overheat: true,
+        low_fps: false,
+        summary: "CPU/GPU 高温".to_string(),
+    };
     let minimal_cfg = base_overlay_cfg(OverlayPreset::MinimalFps);
     let detailed_cfg = base_overlay_cfg(OverlayPreset::DetailedCard);
     let full_cfg = base_overlay_cfg(OverlayPreset::FullMonitor);
 
-    let cases: [(&str, &OverlayConfig, &MetricsSnapshot, f32, Backdrop); 12] = [
+    let cases: [(&str, &OverlayConfig, &MetricsSnapshot, f32, Backdrop); 16] = [
         ("compact_game_dark.png", &compact_cfg, &game_snap, 1.0, Backdrop::DarkGame),
         ("compact_game_snow.png", &compact_cfg, &game_snap, 1.0, Backdrop::LightSnow),
         ("compact_idle_dark.png", &compact_cfg, &idle_snap, 1.0, Backdrop::DarkGame),
@@ -411,6 +464,10 @@ fn selftest_render_overlay(out_dir_arg: Option<&str>) -> Result<(), String> {
         ("full_monitor_dark.png", &full_cfg, &game_snap, 1.0, Backdrop::DarkGame),
         ("compact_alpha.png", &compact_cfg, &game_snap, 1.0, Backdrop::Transparent),
         ("compact_blur_dark.png", &compact_blur_cfg, &game_snap, 1.0, Backdrop::DarkGame),
+        ("compact_rich_dark.png", &compact_rich_cfg, &game_snap, 1.0, Backdrop::DarkGame),
+        ("compact_transparent_snow.png", &compact_transparent_cfg, &game_snap, 1.0, Backdrop::LightSnow),
+        ("compact_transparent_dark.png", &compact_transparent_cfg, &game_snap, 1.0, Backdrop::DarkGame),
+        ("compact_rec_alert_snow.png", &compact_transparent_cfg, &rec_alert_snap, 1.0, Backdrop::LightSnow),
     ];
 
     let mut results = Vec::with_capacity(cases.len());

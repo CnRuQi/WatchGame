@@ -3445,6 +3445,7 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "eframe",
+ "png 0.17.16",
  "serde",
  "serde_json",
  "sha2",
